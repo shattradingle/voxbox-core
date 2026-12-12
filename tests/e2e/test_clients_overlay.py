@@ -113,11 +113,14 @@ def test_f18_t2_ws_duplicate_client_msg_id_deduplicated(voxbox_harness: VoxboxHa
         for _ in range(2):
             ws.send_json({"type": "text", "text": "what time is it", "client_msg_id": "dup-id-42"})
         acks = 0
-        for _ in range(10):
+        for _ in range(40):
             try:
-                frame = ws.recv_json(timeout=1.0)
+                raw = ws.recv(timeout=1.0)
             except TimeoutError:
                 break
+            if isinstance(raw, bytes):
+                continue
+            frame = json.loads(raw)
             if frame.get("type") == "outbox_ack" and frame.get("client_msg_id") == "dup-id-42":
                 acks += 1
         assert acks >= 1
