@@ -45,7 +45,7 @@ def test_t4_01_noisy_street_bystander_rejected_turn_closed_400ms(voxbox_harness:
         "        return wf.readframes(wf.getnframes())\n"
         "fe = AudioFrontend()\n"
         "fe.enroll_speaker(lp(sys.argv[1]))\n"
-        "td = TurnDetector(trailing_silence_ms=350)\n"
+        "td = TurnDetector(trailing_silence_ms=350, max_silence_ms=350)\n"
         "echo = EchoGate()\n"
         "pcm = lp(sys.argv[2])\n"
         "target_end = float(sys.argv[3])\n"
