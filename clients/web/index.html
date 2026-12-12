@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>voxbox HUD</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%2338bdf8'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="brand">
+        <span class="brand-dot" id="conn-dot" data-state="disconnected"></span>
+        <span class="brand-name">voxbox</span>
+        <span class="pill" id="conn-pill">disconnected</span>
+        <span class="pill pill-muted hidden" id="fp-pill" title="TOFU TLS SHA-256 fingerprint"></span>
+      </div>
+
+      <section class="latency-hud" id="latency-hud" aria-label="Per-turn latency metrics">
+        <div class="metric"><span class="metric-label">VAD/EOU</span><span class="metric-val" id="m-vad">--</span></div>
+        <div class="metric"><span class="metric-label">STT</span><span class="metric-val" id="m-stt">--</span></div>
+        <div class="metric"><span class="metric-label">LLM TTFT</span><span class="metric-val" id="m-llm">--</span></div>
+        <div class="metric"><span class="metric-label">TTS TTFA</span><span class="metric-val" id="m-tts">--</span></div>
+        <div class="metric"><span class="metric-label">TOTAL</span><span class="metric-val" id="m-total">--</span></div>
+        <div class="metric"><span class="metric-label">RSS</span><span class="metric-val" id="m-rss">--</span></div>
+      </section>
+
+      <div class="top-actions">
+        <button type="button" class="btn btn-ghost" id="drawer-toggle" aria-expanded="false">
+          Cards <span class="badge" id="card-count">0</span>
+        </button>
+        <button type="button" class="btn btn-ghost" id="settings-btn">Connect</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="voice-stage">
+        <div class="orb-wrap">
+          <button type="button" class="voice-orb" id="voice-orb" data-state="idle" aria-label="Toggle microphone or barge in">
+            <span class="orb-ring orb-ring-outer"></span>
+            <span class="orb-ring orb-ring-inner"></span>
+            <span class="orb-core"></span>
+          </button>
+          <div class="orb-status">
+            <span id="state-label">idle</span>
+            <span class="state-hint" id="state-hint">tap orb to listen or barge in</span>
+          </div>
+        </div>
+
+        <div class="waveform-panel">
+          <canvas id="waveform" width="760" height="84" aria-label="Live audio waveform"></canvas>
+        </div>
+
+        <section class="approval-stack" id="approval-stack" aria-live="assertive"></section>
+
+        <section class="transcript-panel">
+          <div class="panel-head">
+            <span>Live Transcript</span>
+            <span class="outbox-status" id="outbox-status">outbox synced</span>
+          </div>
+          <div class="transcript-feed" id="transcript-feed" aria-live="polite"></div>
+        </section>
+
+        <form class="composer" id="composer-form" autocomplete="off">
+          <input
+            type="text"
+            id="composer-input"
+            class="composer-input"
+            placeholder="Say something or type a command..."
+            aria-label="Command input"
+          />
+          <button type="submit" class="btn btn-primary" id="send-btn">Send</button>
+          <button type="button" class="btn btn-danger" id="barge-btn">Barge-In</button>
+        </form>
+      </section>
+
+      <aside class="card-drawer" id="card-drawer" data-open="false" aria-label="Rich card drawer">
+        <div class="drawer-head">
+          <h2>Rich Cards</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="drawer-close">Close</button>
+        </div>
+        <div class="card-list" id="card-list">
+          <p class="empty-note" id="card-empty">No cards yet.</p>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div class="modal-backdrop hidden" id="connect-modal" role="dialog" aria-modal="true" aria-label="Connection settings">
+    <div class="modal-card">
+      <h3>Gateway Connection</h3>
+      <label class="field">
+        <span>WebSocket URL</span>
+        <input type="text" id="cfg-url" placeholder="ws://127.0.0.1:8798/ws" />
+      </label>
+      <label class="field">
+        <span>Auth Token</span>
+        <input type="password" id="cfg-token" placeholder="optional token" />
+      </label>
+      <label class="field">
+        <span>Pairing URI (voxbox://pair?...)</span>
+        <input type="text" id="cfg-pair" placeholder="paste pairing URI to auto-fill" />
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="cfg-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="cfg-save">Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/audio.js"></script>
+  <script src="/static/cards.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

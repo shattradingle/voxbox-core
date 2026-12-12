@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Voxbox</string>
+    <string name="notif_channel_name">Voxbox Voice</string>
+    <string name="notif_channel_desc">Active full-duplex voice session</string>
+</resources>

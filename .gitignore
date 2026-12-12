@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+bench/fixtures/*.wav
+/build/
+clients/android/.gradle/
+clients/android/build/
+clients/android/app/build/

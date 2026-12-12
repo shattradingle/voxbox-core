@@ -1,0 +1,90 @@
+{
+  "sample_rate": 16000,
+  "channels": 1,
+  "sampwidth": 2,
+  "fixtures": [
+    {
+      "file": "short_got_it.wav",
+      "kind": "short_phrase",
+      "transcript": "got it",
+      "duration_s": 1.0857
+    },
+    {
+      "file": "short_three_minutes.wav",
+      "kind": "short_phrase",
+      "transcript": "three minutes away",
+      "duration_s": 1.8086
+    },
+    {
+      "file": "short_weather.wav",
+      "kind": "short_phrase",
+      "transcript": "what is the weather",
+      "duration_s": 1.5011
+    },
+    {
+      "file": "clean_speech.wav",
+      "kind": "clean_speech",
+      "transcript": "Check my calendar for tomorrow morning and tell me if I need an umbrella before nine.",
+      "duration_s": 5.5769
+    },
+    {
+      "file": "turn_complete.wav",
+      "kind": "turn_complete",
+      "transcript": "What time does the next train leave for London?",
+      "expected_complete": true,
+      "duration_s": 3.1114
+    },
+    {
+      "file": "turn_incomplete.wav",
+      "kind": "turn_incomplete",
+      "transcript": "Three minutes away",
+      "expected_complete": false,
+      "duration_s": 1.6039
+    },
+    {
+      "file": "street_noise_10db.wav",
+      "kind": "street_noise",
+      "transcript": "Check my calendar for tomorrow morning and tell me if I need an umbrella before nine.",
+      "snr_db": 10.0,
+      "duration_s": 5.5769
+    },
+    {
+      "file": "street_noise_5db.wav",
+      "kind": "street_noise",
+      "transcript": "Check my calendar for tomorrow morning and tell me if I need an umbrella before nine.",
+      "snr_db": 5.0,
+      "duration_s": 5.5769
+    },
+    {
+      "file": "target_enroll_6s.wav",
+      "kind": "enrollment",
+      "transcript": "Check my calendar for tomorrow morning and let me know when the next train departs. Set a ten minute timer before I head out the door.",
+      "duration_s": 8.4136
+    },
+    {
+      "file": "two_speaker_mixed.wav",
+      "kind": "two_speaker",
+      "transcript": "Set a timer for ten minutes and check the weather",
+      "bystander_transcript": "Yeah I think the train was delayed by twenty minutes",
+      "target_end_s": 3.5168,
+      "silence_gap_ms": 350,
+      "duration_s": 7.3361
+    },
+    {
+      "file": "echo_bleed_only_minus6db.wav",
+      "kind": "echo_bleed_only",
+      "assistant_transcript": "I have set a timer for ten minutes and the weather in London is overcast at eleven degrees.",
+      "echo_bleed_db": -6.0,
+      "duration_s": 6.1647
+    },
+    {
+      "file": "echo_bleed_bargein.wav",
+      "kind": "echo_bleed_bargein",
+      "transcript": "Stop, cancel that timer",
+      "assistant_transcript": "I have set a timer for ten minutes and the weather in London is overcast at eleven degrees.",
+      "echo_bleed_db": -6.0,
+      "bargein_start_s": 1.8,
+      "duration_s": 6.1647
+    }
+  ]
+}
