@@ -53,6 +53,16 @@ class VecHit:
 
 
 def _rss_kb() -> int:
+    """Return current process VmRSS in KiB on Linux (avoids inherited fork ru_maxrss)."""
+    try:
+        status_text = Path("/proc/self/status").read_text(encoding="utf-8")
+    except OSError:
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    for line in status_text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1])
     return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 

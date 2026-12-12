@@ -87,8 +87,22 @@ class TestVecWorkerClient:
             stats = worker.ping()
             assert stats["ok"] is True
             assert stats["rss_kb"] > 0
-            # HashEmbedder worker must stay lightweight (< 150 MB RSS)
+            # HashEmbedder worker must stay lightweight (< 150 MB VmRSS even from heavy parent)
             assert stats["rss_kb"] < 150 * 1024
+
+    def test_subprocess_rss_not_inflated_by_parent_allocation(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "mem_rss.db"
+        _create_vec_db(db_path, [(1, "Prefers concise replies.")], HashEmbedder())
+        # Touch a 160 MB parent buffer so parent hiwater_rss > 160 MB before spawning worker
+        parent_buf = bytearray(160 * 1024 * 1024)
+        for i in range(0, len(parent_buf), 4096):
+            parent_buf[i] = 1
+        try:
+            with VecWorkerClient(timeout_s=10.0) as worker:
+                stats = worker.ping()
+                assert 0 < stats["rss_kb"] < 150 * 1024
+        finally:
+            del parent_buf
 
     def test_subprocess_timeout_kills_worker_and_recovers(self, tmp_path: Path) -> None:
         db_path = tmp_path / "mem.db"
