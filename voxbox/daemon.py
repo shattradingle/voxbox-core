@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from httpx import HTTPError
 
 from voxbox import daemon_turn
 from voxbox.config import VoxboxSettings, load_settings
@@ -48,6 +52,11 @@ from voxbox.protocol.transport_ws import (
     ensure_self_signed_cert,
 )
 
+logger = logging.getLogger(__name__)
+
+# Optional integrations (MCP transport, model warm-up) must never block voice service.
+_OPTIONAL_FAILURES = (OSError, RuntimeError, ValueError, ImportError, TimeoutError, HTTPError, ExceptionGroup)
+
 
 class VoxboxDaemon:
     """Unified voice pipeline daemon bridging transport_ws, FrameBus/DashBus, audio, brain, memory, and TTS."""
@@ -86,7 +95,6 @@ class VoxboxDaemon:
         self._pending_approvals: dict[str, asyncio.Future[ApprovalDecision]] = {}
         self._history: list[dict[str, str]] = []
         self._last_metrics: TurnMetrics | None = None
-        self._running: bool = False
 
         async def _on_ws_text(session_id: str, text: str, _meta: dict[str, Any]) -> None:
             await daemon_turn.start_text_turn(self, session_id, text)
@@ -133,18 +141,31 @@ class VoxboxDaemon:
         cls,
         settings: VoxboxSettings | None = None,
         auth_token: str | None = None,
+        *,
+        live_pipeline: bool = False,
+        tls: bool | None = None,
     ) -> VoxboxDaemon:
         resolved = settings or load_settings()
         dash_bus = DashBus()
-        components = build_components_from_settings(resolved, dash_bus)
+        components = build_components_from_settings(
+            resolved, dash_bus, live_pipeline=live_pipeline
+        )
         return cls(
-            config=DaemonConfig.from_settings(resolved, auth_token=auth_token),
+            config=DaemonConfig.from_settings(resolved, auth_token=auth_token, tls=tls),
             components=components,
             dash_bus=dash_bus,
         )
 
     def create_app(self) -> FastAPI:
-        return self.gateway.create_app()
+        @asynccontextmanager
+        async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+            await self.start()
+            try:
+                yield
+            finally:
+                await self.stop()
+
+        return self.gateway.create_app(lifespan=_lifespan)
 
     def get_metrics_snapshot(self) -> dict[str, Any]:
         """Return live daemon RSS and latest turn latency telemetry for GET /metrics."""
@@ -157,12 +178,22 @@ class VoxboxDaemon:
         }
 
     async def start(self) -> None:
-        self._running = True
+        if self.components.mcp_host is not None:
+            for cfg in self.components.mcp_servers:
+                try:
+                    await self.components.mcp_host.connect_server(cfg)
+                except _OPTIONAL_FAILURES as exc:
+                    logger.warning("MCP server failed to connect: %s", exc)
+        for name in ("stt", "tts"):
+            if callable(warm := getattr(getattr(self.components, name, None), "warm_up", None)):
+                try:
+                    await asyncio.to_thread(warm)
+                except _OPTIONAL_FAILURES as exc:
+                    logger.warning("%s warm-up failed: %s", name, exc)
         if self.components.livekit is not None and self.components.livekit.is_available():
             await self.components.livekit.start()
 
     async def stop(self) -> None:
-        self._running = False
         await self.trigger_barge_in("daemon", reason="shutdown")
         if self.components.livekit is not None and self.components.livekit.running:
             await self.components.livekit.stop()
@@ -170,6 +201,12 @@ class VoxboxDaemon:
             if not fut.done():
                 fut.set_result(ApprovalDecision(approval_id=aid, approved=False, timed_out=True))
         self._pending_approvals.clear()
+        if self.components.mcp_host is not None:
+            await self.components.mcp_host.close()
+        for name in ("stt", "tts"):
+            close = getattr(getattr(self.components, name, None), "close", None)
+            if callable(close):
+                close()
         if self.components.memory is not None and hasattr(self.components.memory, "close"):
             self.components.memory.close()
 

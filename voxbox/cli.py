@@ -11,7 +11,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import socket
 import subprocess
 import sys
@@ -29,6 +28,10 @@ import yaml
 from voxbox.config import (
     ModelCheckResult, ModelIntegrityError, ModelSpec, OverlaySecurityError,
     VoxboxSettings, crc32c_file, load_settings, resolve_model_path, verify_model,
+)
+from voxbox.protocol.ws_tls import (
+    build_pairing_payload, compute_cert_fingerprint, encode_pairing_uri,
+    ensure_self_signed_cert, write_private_file,
 )
 
 RESERVED_R7_PORTS = frozenset({8790, 8791, 8802, 8803, 8765, 8835, 8840, 8093, 8795, 3001, 11434})
@@ -119,36 +122,25 @@ def ensure_models(settings: VoxboxSettings, *, download: bool = True, strict: bo
     return results
 
 
-def _ensure_pair_credentials(data_dir: Path, explicit_token: str | None = None, cert_path: Path | None = None) -> tuple[str, str]:
+def _ensure_pair_credentials(data_dir: Path, explicit_token: str | None = None, cert_path: Path | None = None, host: str | None = None) -> tuple[str, str]:
+    """Return (token, DER sha256 hex) shared with the daemon's WSS/TOFU setup."""
     data_dir.mkdir(parents=True, exist_ok=True)
     tok_file = data_dir / "pair_token"
     if explicit_token:
         token = explicit_token.strip()
-    elif tok_file.is_file():
-        token = tok_file.read_text(encoding="utf-8").strip()
+    elif tok_file.is_file() and (existing := tok_file.read_text(encoding="utf-8").strip()):
+        token = existing
     else:
         token = secrets.token_urlsafe(24)
-        tok_file.write_text(token + "\n", encoding="utf-8")
-        tok_file.chmod(0o600)
+        write_private_file(tok_file, token + "\n")
+    if cert_path is not None and cert_path.is_file():
+        return token, compute_cert_fingerprint(cert_path.read_bytes()).removeprefix("sha256:")
     certs_dir = data_dir / "certs"
-    certs_dir.mkdir(parents=True, exist_ok=True)
-    cert = cert_path or (certs_dir / "server.crt")
-    if cert.is_file():
-        return token, hashlib.sha256(cert.read_bytes()).hexdigest()
-    fp_file = certs_dir / "tofu_sha256.txt"
-    if fp_file.is_file() and len(cached := fp_file.read_text(encoding="utf-8").strip()) == 64:
-        return token, cached
-    if openssl := shutil.which("openssl"):
-        key = certs_dir / "server.key"
-        cmd = [openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-               "-keyout", str(key), "-out", str(cert), "-days", "365", "-nodes", "-subj", "/CN=voxbox"]
-        if subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False).returncode == 0 and cert.is_file():
-            key.chmod(0o600)
-            fp = hashlib.sha256(cert.read_bytes()).hexdigest()
-            fp_file.write_text(fp + "\n", encoding="utf-8")
-            return token, fp
-    fp = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
-    fp_file.write_text(fp + "\n", encoding="utf-8")
+    cert_info = ensure_self_signed_cert(
+        certs_dir, hostnames=[h for h in (host, "localhost", "127.0.0.1") if h]
+    )
+    fp = cert_info.fingerprint_sha256.removeprefix("sha256:")
+    write_private_file(certs_dir / "tofu_sha256.txt", fp + "\n")
     return token, fp
 
 
@@ -216,9 +208,13 @@ def _cmd_pair(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"pair: {exc}", file=sys.stderr)
         return 1
-    token, fp = _ensure_pair_credentials(settings.data_dir, args.token, args.cert)
+    token, fp = _ensure_pair_credentials(settings.data_dir, args.token, args.cert, host=host)
     ws_url = f"{args.scheme}://{host}:{port}/ws"
-    uri = f"voxbox://pair?{urllib.parse.urlencode({'host': host, 'port': port, 'scheme': args.scheme, 'token': token, 'sha256': fp})}"
+    uri = encode_pairing_uri(
+        build_pairing_payload(
+            host=host, port=port, token=token, fingerprint_sha256=fp, tls=args.scheme == "wss"
+        )
+    )
     payload = {"host": host, "port": port, "scheme": args.scheme, "ws_url": ws_url, "token": token,
                "fingerprint": fp, "sha256": fp, "tofu_sha256": fp, "payload_uri": uri}
     if args.json:

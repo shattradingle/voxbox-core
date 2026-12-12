@@ -144,8 +144,8 @@ class WSGateway:
                 sent += 1
         return sent
 
-    def create_app(self) -> FastAPI:
-        app = FastAPI(title="voxbox", version="0.1.0")
+    def create_app(self, lifespan: Any = None) -> FastAPI:
+        app = FastAPI(title="voxbox", version="0.1.0", lifespan=lifespan)
         web_dir = self.config.web_dir if self.config.web_dir is not None else _default_web_dir()
 
         @app.get("/health")

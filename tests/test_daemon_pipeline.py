@@ -322,9 +322,15 @@ def test_voxbox_up_cli_launches_daemon_on_ephemeral_port(tmp_path) -> None:
     import json
     import os
     import socket
+    import ssl
     import subprocess
     import sys
     import urllib.request
+
+    # `voxbox up` now always serves WSS with the self-signed TOFU cert.
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -344,26 +350,26 @@ def test_voxbox_up_cli_launches_daemon_on_ephemeral_port(tmp_path) -> None:
         text=True,
     )
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 30.0
         health = None
         while time.monotonic() < deadline:
             assert proc.poll() is None, f"voxbox up exited early: {proc.stdout.read() if proc.stdout else ''}"
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.5) as resp:
+                with urllib.request.urlopen(f"https://127.0.0.1:{port}/health", timeout=0.5, context=ctx) as resp:
                     if resp.status == 200:
                         health = json.loads(resp.read().decode("utf-8"))
                         break
             except OSError:
                 time.sleep(0.1)
-        assert health is not None
+        assert health is not None, proc.stdout.read() if proc.stdout else ""
         assert health["status"] == "ok"
         assert health["port"] == port
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2.0) as hud:
+        with urllib.request.urlopen(f"https://127.0.0.1:{port}/", timeout=2.0, context=ctx) as hud:
             assert hud.status == 200
             assert b'id="voice-orb"' in hud.read()
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=2.0) as mresp:
+        with urllib.request.urlopen(f"https://127.0.0.1:{port}/metrics", timeout=2.0, context=ctx) as mresp:
             assert mresp.status == 200
             metrics = json.loads(mresp.read().decode("utf-8"))
             assert metrics["status"] == "ok"

@@ -8,7 +8,9 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import resource
+import tempfile
 import time
 import urllib.parse
 from collections import OrderedDict
@@ -122,10 +124,8 @@ class TLSCertInfo:
 
 def normalize_fingerprint(fingerprint: str) -> str:
     """Normalize a SHA-256 fingerprint string to lowercase `sha256:<64hex>`."""
-    cleaned = fingerprint.strip().lower()
-    cleaned = cleaned.removeprefix("sha256:")
-    cleaned = cleaned.replace(":", "").replace("-", "").replace(" ", "")
-    return f"sha256:{cleaned}"
+    cleaned = fingerprint.strip().lower().removeprefix("sha256:")
+    return f"sha256:{cleaned.replace(':', '').replace('-', '').replace(' ', '')}"
 
 
 def compute_cert_fingerprint(cert_pem_or_der: bytes) -> str:
@@ -144,6 +144,19 @@ def verify_tofu_pin(presented_der: bytes, expected_fingerprint: str) -> bool:
     actual = compute_cert_fingerprint(presented_der)
     expected = normalize_fingerprint(expected_fingerprint)
     return hmac.compare_digest(actual, expected)
+
+
+def write_private_file(path: Path, text: str) -> None:
+    """Atomically write a 0600 secret file so a crash never leaves it truncated."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".voxbox-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def ensure_self_signed_cert(

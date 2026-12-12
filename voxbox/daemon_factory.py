@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 import resource
-from collections.abc import AsyncIterator
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,28 +15,39 @@ from fastapi import FastAPI
 
 from voxbox.adapters.livekit_worker import LiveKitWorkerAdapter
 from voxbox.audio.echo import EchoGate
+from voxbox.audio.turn import TurnDetector
 from voxbox.brain.router import BrainRouter
 from voxbox.brain.speech_gate import gate_for_speech
-from voxbox.brain.tier0 import Tier0Router
 from voxbox.brain.types import BrainContext
 from voxbox.config import VoxboxSettings, load_settings
+from voxbox.daemon_adapters import (
+    RealFrontendAdapter,
+    RealSTTAdapter,
+    RealTTSAdapter,
+    build_brain_components,
+)
+from voxbox.daemon_stubs import (
+    EchoBrain,
+    PassthroughFrontend,
+    SimpleTurnDetector,
+    StubSTT,
+    StubTTS,
+)
 from voxbox.daemon_types import (
     BrainProtocol,
     BrainReply,
     EchoGateProtocol,
-    FrontendEvent,
     FrontendProtocol,
     MemoryProtocol,
     SpeechGateProtocol,
     STTProtocol,
-    TranscriptEvent,
     TTSProtocol,
-    TurnDecision,
     TurnDetectorProtocol,
 )
 from voxbox.memory.store import MemoryStore
 from voxbox.protocol.bus import DashBus
 from voxbox.protocol.transport_ws import DEFAULT_PORT
+from voxbox.protocol.ws_tls import ensure_self_signed_cert, write_private_file
 
 if TYPE_CHECKING:
     from voxbox.daemon import VoxboxDaemon
@@ -59,64 +69,18 @@ def read_rss_mb() -> float:
     return usage.ru_maxrss / 1024.0
 
 
-class _PassthroughFrontend:
-    """Default energy-threshold frontend used when audio modules are not wired yet."""
-
-    def __init__(self, rms_threshold: float = 0.015) -> None:
-        self._threshold = rms_threshold
-
-    def process(self, pcm_16k_int16: bytes) -> FrontendEvent:
-        if len(pcm_16k_int16) < 2:
-            return FrontendEvent(speech_active=False, audio_16k=pcm_16k_int16)
-        samples = len(pcm_16k_int16) // 2
-        total = 0.0
-        for i in range(0, samples * 2, 2):
-            val = int.from_bytes(pcm_16k_int16[i : i + 2], "little", signed=True) / 32768.0
-            total += val * val
-        rms = math.sqrt(total / max(1, samples))
-        return FrontendEvent(
-            speech_active=rms >= self._threshold,
-            audio_16k=pcm_16k_int16,
-            speaker_verified=True,
-        )
-
-
-class _SimpleTurnDetector:
-    """Default trailing-silence turn detector."""
-
-    def __init__(self, trailing_silence_ms: float = 350.0) -> None:
-        self._trailing_silence_ms = trailing_silence_ms
-
-    def evaluate(self, audio_16k_tail: bytes, vad_active: bool, silence_ms: float) -> TurnDecision:
-        _ = audio_16k_tail
-        complete = (not vad_active) and silence_ms >= self._trailing_silence_ms
-        return TurnDecision(
-            complete=complete,
-            prob=1.0 if complete else 0.0,
-            reason="trailing_silence" if complete else "speaking",
-        )
-
-
-class _StubSTT:
-    async def transcribe_stream(self, audio_pcm: bytes) -> AsyncIterator[TranscriptEvent]:
-        _ = audio_pcm
-        if False:
-            yield TranscriptEvent(text="", is_final=True)
-
-
-class _StubTTS:
-    """Lightweight PCM chunk emitter for test/headless operation when no TTS model is loaded."""
-
-    async def synthesize_stream(self, text: str, stop_event: Any) -> AsyncIterator[bytes]:
-        if not text.strip() or stop_event.is_set():
-            return
-        yield b"\x00" * 640
-
-
-class _EchoBrain:
-    async def respond(self, transcript: str, context: dict[str, Any]) -> BrainReply:
-        _ = context
-        return BrainReply(text=f"Heard: {transcript}", tier="fallback")
+def _card_to_dict(card: Any) -> dict[str, Any]:
+    """Normalize a CardFrame, card-like object, or dict into a plain card payload."""
+    if isinstance(card, dict):
+        return dict(card)
+    return {
+        "id": getattr(card, "id", ""),
+        "kind": getattr(card, "kind", "info"),
+        "title": getattr(card, "title", "Card"),
+        "summary": getattr(card, "summary", ""),
+        "payload": dict(getattr(card, "payload", {}) or {}),
+        "actions": list(getattr(card, "actions", []) or []),
+    }
 
 
 class RealSpeechGateAdapter:
@@ -127,18 +91,7 @@ class RealSpeechGateAdapter:
 
     def gate(self, text: str) -> tuple[str, list[dict[str, Any]]]:
         res = gate_for_speech(text, max_sentences=self._max_sentences)
-        cards: list[dict[str, Any]] = []
-        if res.card is not None:
-            cards.append(
-                {
-                    "id": res.card.id,
-                    "kind": res.card.kind,
-                    "title": res.card.title,
-                    "summary": res.card.summary,
-                    "payload": dict(res.card.payload),
-                    "actions": list(res.card.actions),
-                }
-            )
+        cards = [_card_to_dict(res.card)] if res.card is not None else []
         return res.spoken, cards
 
 
@@ -158,40 +111,39 @@ class RealBrainRouterAdapter:
             turn_id=context.get("turn_id"),
         )
         res = await self.router.handle(ctx)
-        cards = [
-            c
-            if isinstance(c, dict)
-            else {
-                "id": getattr(c, "id", ""),
-                "kind": getattr(c, "kind", "info"),
-                "title": getattr(c, "title", "Card"),
-                "summary": getattr(c, "summary", ""),
-                "payload": dict(getattr(c, "payload", {})),
-                "actions": list(getattr(c, "actions", [])),
-            }
-            for c in (getattr(res, "cards", []) or [])
-        ]
+        raw_cards: list[Any] = []
+        single = getattr(res, "card", None)
+        if single is not None:
+            raw_cards.append(single)
+        raw_cards.extend(getattr(res, "cards", None) or [])
         text = str(
-            getattr(res, "spoken_text", "")
+            getattr(res, "spoken", "")
+            or getattr(res, "spoken_text", "")
             or getattr(res, "full_text", "")
             or getattr(res, "text", "")
         )
-        return BrainReply(text=text, cards=cards, tier=str(getattr(res, "tier", "tier0")))
+        return BrainReply(
+            text=text,
+            cards=[_card_to_dict(c) for c in raw_cards],
+            tier=str(getattr(res, "tier", "tier0")),
+        )
 
 
 @dataclass
 class DaemonComponents:
     """Injectable pipeline components matching voxbox contracts."""
 
-    frontend: FrontendProtocol = field(default_factory=_PassthroughFrontend)
-    turn_detector: TurnDetectorProtocol = field(default_factory=_SimpleTurnDetector)
+    frontend: FrontendProtocol = field(default_factory=PassthroughFrontend)
+    turn_detector: TurnDetectorProtocol = field(default_factory=SimpleTurnDetector)
     echo_gate: EchoGateProtocol = field(default_factory=EchoGate)
-    stt: STTProtocol = field(default_factory=_StubSTT)
-    tts: TTSProtocol = field(default_factory=_StubTTS)
-    brain: BrainProtocol = field(default_factory=_EchoBrain)
+    stt: STTProtocol = field(default_factory=StubSTT)
+    tts: TTSProtocol = field(default_factory=StubTTS)
+    brain: BrainProtocol = field(default_factory=EchoBrain)
     speech_gate: SpeechGateProtocol = field(default_factory=RealSpeechGateAdapter)
     memory: MemoryProtocol | None = None
     livekit: LiveKitWorkerAdapter | None = None
+    mcp_host: Any | None = None
+    mcp_servers: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -208,21 +160,44 @@ class DaemonConfig:
     heartbeat_interval_s: float = 15.0
 
     @classmethod
-    def from_settings(cls, settings: VoxboxSettings, auth_token: str | None = None) -> DaemonConfig:
+    def from_settings(
+        cls,
+        settings: VoxboxSettings,
+        auth_token: str | None = None,
+        *,
+        tls: bool | None = None,
+    ) -> DaemonConfig:
+        cert_dir = _resolve_cert_dir(settings.data_dir)
         return cls(
             host=settings.host,
             port=settings.port,
-            auth_token=auth_token,
-            cert_dir=settings.data_dir / "tls",
+            auth_token=_resolve_auth_token(auth_token, settings.data_dir),
+            tls=_has_cert_pair(cert_dir) if tls is None else bool(tls),
+            cert_dir=cert_dir,
             sample_rate=settings.audio.sample_rate,
         )
+
+
+def _resolve_cert_dir(data_dir: Path) -> Path:
+    """Prefer certs/, but honour an existing legacy tls/ cert pair."""
+    certs = data_dir / "certs"
+    legacy = data_dir / "tls"
+    if not _has_cert_pair(certs) and _has_cert_pair(legacy):
+        return legacy
+    return certs
+
+
+def _has_cert_pair(cert_dir: Path) -> bool:
+    return (cert_dir / "voxbox-cert.pem").is_file() and (cert_dir / "voxbox-key.pem").is_file()
 
 
 def build_components_from_settings(
     settings: VoxboxSettings,
     dash_bus: DashBus,
+    *,
+    live_pipeline: bool = False,
 ) -> DaemonComponents:
-    """Construct real EchoGate, MemoryStore, BrainRouter, and SpeechGate from settings."""
+    """Wire real echo gate, memory, brain tiers, and optionally the audio pipeline."""
     db_path = settings.memory.db_path or (settings.data_dir / "memory.sqlite3")
     db_path.parent.mkdir(parents=True, exist_ok=True)
     memory_store = MemoryStore(
@@ -230,8 +205,8 @@ def build_components_from_settings(
         vec_timeout_s=settings.memory.vec_timeout_s,
         wal_journal_limit_bytes=settings.memory.wal_journal_limit_bytes,
     )
-    router = BrainRouter(tier0=Tier0Router(dash_bus=dash_bus), memory=memory_store)
-    return DaemonComponents(
+    mcp_host, router = build_brain_components(settings, dash_bus, memory_store)
+    components = DaemonComponents(
         echo_gate=EchoGate(
             overlap_threshold=settings.audio.echo_overlap_threshold,
             substring_min_chars=settings.audio.echo_substring_min_chars,
@@ -239,13 +214,39 @@ def build_components_from_settings(
         brain=RealBrainRouterAdapter(router),
         speech_gate=RealSpeechGateAdapter(),
         memory=memory_store,
+        mcp_host=mcp_host,
+        mcp_servers=[cfg for cfg in settings.mcp_servers if cfg.enabled],
     )
+    if live_pipeline:
+        components.frontend = RealFrontendAdapter(settings)
+        components.turn_detector = TurnDetector(
+            backend=settings.audio.turn_backend,
+            threshold=settings.audio.turn_threshold,
+            trailing_silence_ms=float(settings.audio.trailing_silence_ms),
+        )
+        components.stt = RealSTTAdapter(settings)
+        components.tts = RealTTSAdapter(settings)
+    return components
 
 
-def _resolve_auth_token(auth_token: str | None) -> str | None:
+def _resolve_auth_token(auth_token: str | None, data_dir: Path | None = None) -> str | None:
     if auth_token is not None:
         return auth_token
-    return os.environ.get("VOXBOX_AUTH_TOKEN", "").strip() or None
+    if env_token := os.environ.get("VOXBOX_AUTH_TOKEN", "").strip():
+        return env_token
+    if data_dir is not None and (pair_file := data_dir / "pair_token").is_file():
+        return pair_file.read_text(encoding="utf-8").strip() or None
+    return None
+
+
+def _read_or_create_pair_token(data_dir: Path) -> str:
+    """Share the 0600 pair token that `voxbox pair` also reads/writes."""
+    pair_file = data_dir / "pair_token"
+    if pair_file.is_file() and (existing := pair_file.read_text(encoding="utf-8").strip()):
+        return existing
+    token = secrets.token_urlsafe(24)
+    write_private_file(pair_file, token + "\n")
+    return token
 
 
 def create_daemon_app(daemon: VoxboxDaemon | None = None) -> FastAPI:
@@ -279,8 +280,18 @@ def run_daemon(
     resolved = settings or load_settings()
     bind_host = host or resolved.host
     bind_port = port if port is not None else resolved.port
+    resolved_token = _resolve_auth_token(auth_token) or _read_or_create_pair_token(
+        resolved.data_dir
+    )
+    ensure_self_signed_cert(
+        _resolve_cert_dir(resolved.data_dir),
+        hostnames=[bind_host, "localhost", "127.0.0.1"],
+    )
     daemon = VoxboxDaemon.from_settings(
-        settings=resolved, auth_token=_resolve_auth_token(auth_token)
+        settings=resolved,
+        auth_token=resolved_token,
+        live_pipeline=True,
+        tls=True,
     )
     daemon.config.host = bind_host
     daemon.config.port = bind_port

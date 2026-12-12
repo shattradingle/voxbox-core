@@ -255,6 +255,10 @@ async def _stream_tts(
         return 0.0
     daemon._playback_active = True
     await broadcast_control(daemon, {"type": "state", "state": "speaking"})
+    tts_sample_rate = int(
+        getattr(daemon.components.tts, "sample_rate", daemon.config.sample_rate)
+        or daemon.config.sample_rate
+    )
     t_tts = time.perf_counter()
     ttfa_ms = 0.0
     first_chunk = True
@@ -267,9 +271,9 @@ async def _stream_tts(
                 first_chunk = False
             if chunk:
                 daemon.frame_bus.put_nowait(
-                    TTSAudioFrame(pcm=chunk, sample_rate=daemon.config.sample_rate, turn_id=turn_id)
+                    TTSAudioFrame(pcm=chunk, sample_rate=tts_sample_rate, turn_id=turn_id)
                 )
-                await broadcast_audio(daemon, chunk, sample_rate=daemon.config.sample_rate)
+                await broadcast_audio(daemon, chunk, sample_rate=tts_sample_rate)
     finally:
         daemon._playback_active = False
     return ttfa_ms
