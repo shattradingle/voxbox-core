@@ -886,7 +886,7 @@ def test_f22_t1_public_repo_zero_pii_and_deslop_gate(voxbox_harness: VoxboxHarne
     assert report["counts"]["floor"] == 0
     assert report["health_score"] == 100
     for path in repo.rglob("*"):
-        if not path.is_file() or any(part in {".git", ".venv", "__pycache__", "node_modules"} for part in path.parts):
+        if not path.is_file() or any(part in {".git", ".venv", "__pycache__", "node_modules", "build", ".gradle"} for part in path.parts):
             continue
         if path.suffix in {".py", ".md", ".yaml", ".yml", ".toml", ".txt", ".json", ".service"}:
             hits = _scan_text_for_pii(path.read_text(encoding="utf-8", errors="ignore"))

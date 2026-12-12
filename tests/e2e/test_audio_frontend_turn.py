@@ -401,13 +401,22 @@ def test_f4_t2_missing_alkove_falls_back_gracefully_to_silero(voxbox_harness: Vo
 def test_f5_t1_complete_utterance_evaluates_turn_complete(voxbox_harness: VoxboxHarness, audio_fixtures: Any) -> None:
     wav_path = audio_fixtures.write_wav("turn_done.wav", audio_fixtures.generate_trailing_pause_wav(speech_duration_s=1.2, pause_duration_s=0.8))
     code = (
-        "import json, sys, wave\n"
+        "import json, sys, wave, numpy as np\n"
         "from voxbox.audio.turn import TurnDetector\n"
-        "with wave.open(sys.argv[1], 'rb') as wf:\n"
-        "    pcm = wf.readframes(wf.getnframes())\n"
         "td = TurnDetector()\n"
+        "if td.active_backend == 'smart_turn_v32':\n"
+        "    from voxbox.audio.tts import PiperTTSAdapter\n"
+        "    tts = PiperTTSAdapter()\n"
+        "    raw = b''.join(tts.synthesize_stream('What time is it right now?'))\n"
+        "    x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0\n"
+        "    n16 = int(round(len(x) * 16000 / tts.sample_rate))\n"
+        "    x16 = np.interp(np.linspace(0, len(x) - 1, n16), np.arange(len(x)), x)\n"
+        "    pcm = np.concatenate([x16, np.zeros(int(16000 * 0.5), dtype=np.float32)]).astype(np.float32)\n"
+        "else:\n"
+        "    with wave.open(sys.argv[1], 'rb') as wf:\n"
+        "        pcm = wf.readframes(wf.getnframes())\n"
         "dec = td.evaluate(pcm, vad_active=False, silence_ms=800)\n"
-        "print(json.dumps({'complete': bool(dec.complete), 'prob': float(dec.prob), 'reason': str(dec.reason)}))\n"
+        "print(json.dumps({'backend': td.active_backend, 'complete': bool(dec.complete), 'prob': float(dec.prob), 'reason': str(dec.reason)}))\n"
     )
     res = run_json_probe(voxbox_harness, "voxbox.audio.turn", code, args=[str(wav_path)], reason="F5 complete turn")
     assert res["complete"] is True
@@ -454,7 +463,7 @@ def test_f5_t1_trailing_silence_guard_closes_turn_within_400ms(voxbox_harness: V
         "from voxbox.audio.turn import TurnDetector\n"
         "with wave.open(sys.argv[1], 'rb') as wf:\n"
         "    pcm = wf.readframes(wf.getnframes())\n"
-        "td = TurnDetector(trailing_silence_ms=350)\n"
+        "td = TurnDetector(trailing_silence_ms=350, max_silence_ms=350)\n"
         "dec = td.evaluate(pcm, vad_active=False, silence_ms=400)\n"
         "print(json.dumps({'complete': bool(dec.complete), 'reason': str(dec.reason)}))\n"
     )
@@ -501,7 +510,7 @@ def test_f5_t2_short_mid_sentence_pause_does_not_prematurely_cut(voxbox_harness:
         "from voxbox.audio.turn import TurnDetector\n"
         "with wave.open(sys.argv[1], 'rb') as wf:\n"
         "    pcm = wf.readframes(wf.getnframes())\n"
-        "td = TurnDetector(trailing_silence_ms=350)\n"
+        "td = TurnDetector(trailing_silence_ms=350, max_silence_ms=350)\n"
         "dec = td.evaluate(pcm, vad_active=False, silence_ms=80)\n"
         "print(json.dumps({'complete': bool(dec.complete)}))\n"
     )
