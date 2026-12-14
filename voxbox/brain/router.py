@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from voxbox.brain.tier0 import Tier0Router
+from voxbox.brain.tier0 import Tier0Router, _HOW_FAR_RE
 from voxbox.brain.tier1 import Tier1Client
 from voxbox.brain.tier2 import Tier2Agent
 from voxbox.brain.types import BrainContext, BrainResult, MemorySearcher
@@ -28,7 +28,7 @@ _TIER0_QUICK_RE = re.compile(
     r"^(?:stop|cancel|shut\s+up|quiet|never\s*mind|nvm|abort|repeat(?:\s+that)?|"
     r"say\s+that\s+again|wdym|details|more\s+details|what(?:'s|\s+is)?\s+(?:the\s+)?(?:time|date|day)|"
     r"set\s+(?:a\s+)?(?:timer|alarm)|list\s+(?:my\s+)?(?:timers?|alarms?)|"
-    r"cancel\s+(?:my\s+|the\s+)?(?:timer|alarm)|how\s+far(?:\s+away)?\s+am\s+i\s+from|"
+    r"cancel\s+(?:my\s+|the\s+)?(?:timer|alarm)|"
     r"where\s+am\s+i|mute|unmute|status|ping)\b",
     re.IGNORECASE,
 )
@@ -80,7 +80,7 @@ class BrainRouter:
 
     def classify(self, ctx: BrainContext) -> RouteDecision:
         text = ctx.transcript.strip()
-        if not ctx.pending_confirmation and _TIER0_QUICK_RE.match(text):
+        if not ctx.pending_confirmation and (_TIER0_QUICK_RE.match(text) or _HOW_FAR_RE.match(text)):
             return RouteDecision(tier=0, reason="deterministic_intent", sticky=False)
 
         words = text.split()

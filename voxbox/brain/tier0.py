@@ -63,10 +63,11 @@ _ALARM_CANCEL_RE = re.compile(
     re.IGNORECASE,
 )
 _HOW_FAR_RE = re.compile(
-    r"^how\s+far(?:\s+away)?\s+am\s+i\s+from\s+(?P<dest>.+)$",
+    r"^how\s+far(?:\s+away)?\s+(?:(?:(?:am\s+i|is\s+it)\s+)?(?:from|to)\s+"
+    r"(?P<dest>.+)|is\s+(?P<place>.+?)(?:\s+from\s+me)?)$",
     re.IGNORECASE,
 )
-_WHERE_AM_I_RE = re.compile(r"^(?:where\s+am\s+i|my\s+location|current\s+location)$", re.IGNORECASE)
+_WHERE_AM_I_RE = re.compile(r"^(?:where\s+am\s+i(?:\s+right\s+now)?|my\s+location|current\s+location)$", re.IGNORECASE)
 _ROUTE_RE = re.compile(
     r"^(?:(?:walk|walking|drive|driving|cycle|cycling)\s+)?(?:route|directions)\s+to\s+(?P<dest>.+)$",
     re.IGNORECASE,
@@ -240,7 +241,7 @@ class Tier0Router:
         args: dict[str, Any] = {}
         if m := _HOW_FAR_RE.match(norm):
             tool_name = "how_far"
-            args = {"destination": m.group("dest").strip()}
+            args = {"destination": (m.group("dest") or m.group("place")).strip()}
         elif _WHERE_AM_I_RE.match(norm):
             tool_name = "get_current_location"
         elif m := _ROUTE_RE.match(norm):

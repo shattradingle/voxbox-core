@@ -183,7 +183,13 @@ async def handle_audio_frame(
         daemon._silence_ms[session_id] = daemon._silence_ms.get(session_id, 0.0) + frame_ms
         buf.extend(audio_chunk)
 
-    if not daemon._speech_started.get(session_id, False):
+    else:
+        # Retain the onset while VAD confirms speech, bounded to 300 ms of mono PCM16.
+        if speaker_verified and not daemon._playback_active:
+            buf.extend(audio_chunk)
+            del buf[: -(daemon.config.sample_rate * 2 * 300 // 1000)]
+        else:
+            buf.clear()
         return
     decision = daemon.components.turn_detector.evaluate(
         bytes(buf), speech_active, daemon._silence_ms.get(session_id, 0.0)

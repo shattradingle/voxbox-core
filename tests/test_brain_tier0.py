@@ -116,7 +116,12 @@ async def test_tier0_quick_geo_via_mcp_host() -> None:
         assert res.card is not None
         assert len(bus.recent()) == 1
 
-        loc = await router.try_handle(BrainContext(transcript="where am i"))
+        for phrase in ("how far from library?", "how far to library", "how far is it to library",
+                       "how far is library from me?", "how far away is library"):
+            answer = await router.try_handle(BrainContext(transcript=phrase))
+            assert answer and "12" in answer.spoken, phrase
+
+        loc = await router.try_handle(BrainContext(transcript="where am i right now?"))
         assert loc is not None
         assert loc.intent == "quick_geo"
         assert "Central" in loc.spoken

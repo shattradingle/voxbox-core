@@ -385,3 +385,23 @@ def test_voxbox_up_cli_launches_daemon_on_ephemeral_port(tmp_path) -> None:
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_delayed_speech_detection_keeps_bounded_lead_in_until_disconnect() -> None:
+    frontend = _FakeFrontend(speech_active=False)
+    daemon = VoxboxDaemon(components=DaemonComponents(
+        frontend=frontend, turn_detector=_FakeTurnDetector(complete_after=5)
+    ))
+    frame = decode_pcm_frame(encode_pcm_frame(b"ab" * 320, StreamDirection.CLIENT_PCM))
+    for _ in range(50):
+        await daemon.handle_audio_frame("s1", frame)
+    frontend.speech_active = True
+    await daemon.handle_audio_frame("s1", frame)
+    assert daemon._audio_buffers["s1"] == frame.payload * 16
+    close = daemon.gateway.handlers.on_session_close
+    assert close is not None
+    await close("s1")
+    assert "s1" not in daemon._audio_buffers
+    assert "s1" not in daemon._speech_started
+    assert "s1" not in daemon._silence_ms

@@ -96,6 +96,11 @@ class VoxboxDaemon:
         self._history: list[dict[str, str]] = []
         self._last_metrics: TurnMetrics | None = None
 
+        async def _on_session_close(session_id: str) -> None:
+            self._audio_buffers.pop(session_id, None)
+            self._speech_started.pop(session_id, None)
+            self._silence_ms.pop(session_id, None)
+
         async def _on_ws_text(session_id: str, text: str, _meta: dict[str, Any]) -> None:
             await daemon_turn.start_text_turn(self, session_id, text)
 
@@ -115,6 +120,7 @@ class VoxboxDaemon:
                 web_dir=self.config.web_dir,
             ),
             handlers=TransportHandlers(
+                on_session_close=_on_session_close,
                 on_text=_on_ws_text,
                 on_audio=self.handle_audio_frame,
                 on_barge_in=self.trigger_barge_in,

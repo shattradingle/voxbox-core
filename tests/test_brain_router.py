@@ -43,6 +43,7 @@ async def test_router_complexity_and_sticky_lane_classification() -> None:
         clock_fn=lambda: now_t[0],
     )
 
+    assert router.classify(BrainContext(transcript="how far from library?")).tier == 0
     d0 = router.classify(BrainContext(transcript="what time is it"))
     assert d0.tier == 0
 
