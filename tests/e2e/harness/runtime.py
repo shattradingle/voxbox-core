@@ -35,7 +35,9 @@ _KEEP_ENV_KEYS = (
     "UV_CACHE_DIR",
     "VOXBOX_MODEL_DIR",
     "VOXBOX_EXTRA_MODEL_DIRS",
+    "VOXBOX_TTS__PROVIDER",
     "HF_HOME",
+    "MOONSHINE_VOICE_CACHE",
     "HUGGINGFACE_HUB_CACHE",
     "TORCH_HOME",
 )
@@ -80,11 +82,12 @@ def _http_request(
     data: bytes | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 10.0,
+    context: ssl.SSLContext | None = None,
 ) -> HTTPResponse:
-    url = path_or_url if path_or_url.startswith(("http://", "https://")) else f"http://{host}:{port}{path_or_url}"
+    url = path_or_url if path_or_url.startswith(("http://", "https://")) else f"https://{host}:{port}{path_or_url}"
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
             return HTTPResponse(status=int(resp.status), headers=dict(resp.headers.items()), body=resp.read())
     except urllib.error.HTTPError as err:
         return HTTPResponse(
@@ -267,8 +270,8 @@ class VoxboxHarness:
         log_path = self.workspace.root / f"daemon_{self.daemon_port}.log"
         with log_path.open("wb") as log_fh:
             proc = subprocess.Popen(cmd, cwd=str(self.workspace.root), env=self.build_env(env_overrides), stdout=log_fh, stderr=subprocess.STDOUT)
-        base_url = f"http://{self.daemon_host}:{self.daemon_port}"
-        daemon = DaemonProcess(proc, self.daemon_host, self.daemon_port, base_url, f"ws://{self.daemon_host}:{self.daemon_port}/ws", log_path)
+        base_url = f"https://{self.daemon_host}:{self.daemon_port}"
+        daemon = DaemonProcess(proc, self.daemon_host, self.daemon_port, base_url, f"wss://{self.daemon_host}:{self.daemon_port}/ws", log_path)
         self._daemons.append(daemon)
         deadline = time.monotonic() + ready_timeout
         while time.monotonic() < deadline:
@@ -285,16 +288,20 @@ class VoxboxHarness:
         daemon.stop()
         raise RuntimeError(f"Daemon failed to become ready within {ready_timeout}s:\n{daemon.read_logs()[-1500:]}")
 
+    def _daemon_tls(self) -> ssl.SSLContext:
+        cert = self.workspace.data_dir / "certs" / "voxbox-cert.pem"
+        return ssl.create_default_context(cafile=str(cert))
+
     def http_get(self, path_or_url: str, headers: dict[str, str] | None = None, timeout: float = 10.0) -> HTTPResponse:
-        return _http_request(self.daemon_host, self.daemon_port, "GET", path_or_url, headers=headers, timeout=timeout)
+        return _http_request(self.daemon_host, self.daemon_port, "GET", path_or_url, headers=headers, timeout=timeout, context=self._daemon_tls())
 
     def http_post_json(self, path_or_url: str, payload: Any, headers: dict[str, str] | None = None, timeout: float = 10.0) -> HTTPResponse:
         merged = {"Content-Type": "application/json", **(headers or {})}
-        return _http_request(self.daemon_host, self.daemon_port, "POST", path_or_url, data=json.dumps(payload).encode("utf-8"), headers=merged, timeout=timeout)
+        return _http_request(self.daemon_host, self.daemon_port, "POST", path_or_url, data=json.dumps(payload).encode("utf-8"), headers=merged, timeout=timeout, context=self._daemon_tls())
 
     def ws_connect(self, path_or_url: str = "/ws", headers: dict[str, str] | None = None, timeout: float = 10.0, ssl_context: ssl.SSLContext | None = None) -> PureStdlibWebSocket:
-        url = path_or_url if path_or_url.startswith(("ws://", "wss://")) else f"ws://{self.daemon_host}:{self.daemon_port}{path_or_url}"
-        ws = PureStdlibWebSocket.connect(url, headers=headers, timeout=timeout, ssl_context=ssl_context)
+        url = path_or_url if path_or_url.startswith(("ws://", "wss://")) else f"wss://{self.daemon_host}:{self.daemon_port}{path_or_url}"
+        ws = PureStdlibWebSocket.connect(url, headers=headers, timeout=timeout, ssl_context=ssl_context or self._daemon_tls())
         self._websockets.append(ws)
         return ws
 
