@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable, Sequence
@@ -23,8 +24,48 @@ from voxbox.brain.stream_client import (
 from voxbox.brain.types import BrainContext, BrainResult
 from voxbox.config import ProviderEndpoint
 from voxbox.mcp.host import MCPHost
-from voxbox.mcp.safety import SpeculativeSideEffectError
-from voxbox.protocol.bus import DashBus
+from voxbox.mcp.safety import (
+    ApprovalRequiredError,
+    ApprovalVerificationError,
+    SpeculativeSideEffectError,
+)
+from voxbox.protocol.bus import AbortSignal, DashBus
+
+
+async def _await_with_abort(coro: Any, abort_signal: AbortSignal | None) -> tuple[bool, Any]:
+    """Run an awaitable while racing against AbortSignal, cancelling cleanly on abort."""
+    if abort_signal is None:
+        return False, await coro
+    if abort_signal.is_set():
+        coro.close()
+        return True, None
+
+    work_task: asyncio.Task[Any] = asyncio.create_task(coro)
+    abort_task: asyncio.Task[str] = asyncio.create_task(abort_signal.wait())
+    done, pending = await asyncio.wait(
+        {work_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
+    )
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    if abort_task in done and work_task not in done:
+        return True, None
+    return False, work_task.result()
+
+
+def approval_denied_tool_result(tool_name: str, exc: BaseException) -> dict[str, Any]:
+    """Build structured tool failure payload when approval is denied, timed out, or blocked."""
+    return {
+        "ok": False,
+        "state": {
+            "error": getattr(exc, "reason", "approval_required"),
+            "approved": False,
+            "tool": tool_name,
+        },
+        "summary": str(exc),
+    }
 
 DEFAULT_FAST_PROVIDERS: tuple[ProviderEndpoint, ...] = (
     ProviderEndpoint(
@@ -86,10 +127,17 @@ class Tier1Client:
         self.temperature = temperature
 
     async def _run_tool_calls(
-        self, tool_calls: list[dict[str, Any]], *, speculative: bool
-    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        self,
+        tool_calls: list[dict[str, Any]],
+        *,
+        speculative: bool,
+        foreground: bool = True,
+        abort_signal: AbortSignal | None = None,
+    ) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], bool]:
         executed: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for call in tool_calls:
+            if abort_signal is not None and abort_signal.is_set():
+                return executed, True
             fn = call.get("function") or {}
             name = str(fn.get("name", ""))
             args = parse_tool_arguments(str(fn.get("arguments", "")))
@@ -110,53 +158,64 @@ class Tier1Client:
                 raise SpeculativeSideEffectError(
                     f"Speculative generation blocked non-read-only tool '{name}'"
                 )
-            res = await self.mcp_host.call_tool(name, args, speculative=speculative)
+            call_kwargs: dict[str, Any] = {"speculative": speculative}
+            if not foreground:
+                call_kwargs["foreground"] = False
+            try:
+                aborted, res = await _await_with_abort(
+                    self.mcp_host.call_tool(name, args, **call_kwargs),
+                    abort_signal,
+                )
+            except (ApprovalRequiredError, ApprovalVerificationError) as exc:
+                executed.append((call, approval_denied_tool_result(name, exc)))
+                continue
+            if aborted:
+                return executed, True
             executed.append((call, res.to_dict()))
-        return executed
+        return executed, False
 
     async def complete(
         self,
         ctx: BrainContext,
         *,
         on_delta: Callable[[str], Any] | None = None,
+        foreground: bool = True,
     ) -> BrainResult:
         """Run a fast streaming turn, enforcing speculative tool safety and speech gating."""
         t0 = time.perf_counter()
         if ctx.abort_signal is not None and ctx.abort_signal.is_set():
             return BrainResult(tier=1, spoken="", full_text="", aborted=True)
 
+        eff_foreground = (
+            foreground
+            and bool(getattr(ctx, "foreground", True))
+            and not bool(getattr(ctx, "background", False))
+        )
         messages = build_messages(ctx, default_system=DEFAULT_SYSTEM_PROMPT)
         openai_tools = self.mcp_host.list_openai_tools() if self.mcp_host is not None else None
-        outcome = await stream_with_failover(
-            self.providers,
-            messages,
-            tools=openai_tools or None,
-            http_client=self._http_client,
-            abort_signal=ctx.abort_signal,
-            on_delta=on_delta,
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-        )
-        if outcome.aborted:
-            return BrainResult(
-                tier=1,
-                spoken="",
-                full_text=outcome.text,
-                provider=outcome.provider,
-                model=outcome.model,
-                ttft_ms=outcome.ttft_ms,
-                total_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                aborted=True,
+        async def stream(tools):
+            return await stream_with_failover(
+                self.providers, messages, tools=tools, http_client=self._http_client,
+                abort_signal=ctx.abort_signal, on_delta=on_delta,
+                max_tokens=self.max_tokens, temperature=self.temperature,
             )
 
         tool_log: list[dict[str, Any]] = []
+        outcome = await stream(openai_tools or None)
+        if outcome.aborted:
+            return _aborted_result(outcome, t0, tool_log)
         if outcome.tool_calls:
-            executed = await self._run_tool_calls(outcome.tool_calls, speculative=ctx.speculative)
+            executed, tools_aborted = await self._run_tool_calls(
+                outcome.tool_calls, speculative=ctx.speculative,
+                foreground=eff_foreground, abort_signal=ctx.abort_signal,
+            )
+            tool_log = [{"name": c["function"]["name"], "result": r} for c, r in executed]
+            if tools_aborted:
+                return _aborted_result(outcome, t0, tool_log)
             messages.append(
                 {"role": "assistant", "content": outcome.text, "tool_calls": outcome.tool_calls}
             )
             for call, res_dict in executed:
-                tool_log.append({"name": call["function"]["name"], "result": res_dict})
                 messages.append(
                     {
                         "role": "tool",
@@ -164,16 +223,9 @@ class Tier1Client:
                         "content": json.dumps(res_dict),
                     }
                 )
-            outcome = await stream_with_failover(
-                self.providers,
-                messages,
-                tools=None,
-                http_client=self._http_client,
-                abort_signal=ctx.abort_signal,
-                on_delta=on_delta,
-                max_tokens=self.max_tokens,
-                temperature=self.temperature,
-            )
+            outcome = await stream(None)
+            if outcome.aborted:
+                return _aborted_result(outcome, t0, tool_log)
 
         gated = gateForSpeech(outcome.text, dash_bus=self.dash_bus)
         return BrainResult(
@@ -188,6 +240,14 @@ class Tier1Client:
             aborted=outcome.aborted,
             tool_calls_made=tool_log,
         )
+
+
+def _aborted_result(outcome: StreamOutcome, start: float, calls: list[dict[str, Any]]) -> BrainResult:
+    return BrainResult(
+        tier=1, spoken="", full_text=outcome.text, provider=outcome.provider,
+        model=outcome.model, ttft_ms=outcome.ttft_ms, aborted=True,
+        total_ms=round((time.perf_counter() - start) * 1000.0, 2), tool_calls_made=calls,
+    )
 
 
 __all__ = [

@@ -255,6 +255,10 @@ async def _stream_single_provider(
         "chat_template_kwargs": {"enable_thinking": False},
         "reasoning": {"enabled": False},
     }
+    if provider.name == "ollama":
+        payload["reasoning_effort"] = "none"
+        payload.pop("reasoning")
+        payload.pop("chat_template_kwargs")
     if tools:
         payload["tools"] = tools
 

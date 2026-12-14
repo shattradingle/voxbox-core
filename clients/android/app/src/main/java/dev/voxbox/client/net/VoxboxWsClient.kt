@@ -11,14 +11,12 @@ import org.json.JSONObject
 
 /**
  * OkHttp WSS/WS client with TOFU SHA-256 certificate pinning, tagged PCM streaming,
- * and JSON control frame dispatch.
+ * JSON control frame dispatch, and stale-callback/close race guards.
  */
-class VoxboxWsClient(
+open class VoxboxWsClient(
     private val config: PairingConfig,
     private val listener: Listener,
-    private val client: OkHttpClient = TofuPinning.buildOkHttpClient(
-        config.fingerprintSha256.takeIf { config.tls && it.isNotBlank() }
-    ),
+    private val client: OkHttpClient = buildClient(config),
 ) {
     interface Listener {
         fun onOpen()
@@ -27,21 +25,33 @@ class VoxboxWsClient(
         fun onClosed(reason: String)
     }
 
-    @Volatile private var socket: WebSocket? = null
+    private val lock = Any()
+    private var activeSocket: WebSocket? = null
     @Volatile private var open: Boolean = false
+    @Volatile private var closedByCaller: Boolean = false
 
-    val isOpen: Boolean
-        get() = open && socket != null
+    open val isOpen: Boolean
+        get() = synchronized(lock) { open && !closedByCaller && activeSocket != null }
 
-    fun connect(route: String = "headphones") {
+    open fun connect(route: String = "headphones") {
         val req = Request.Builder().url(config.wsUrl).build()
-        socket = client.newWebSocket(req, object : WebSocketListener() {
+        val wsListener = object : WebSocketListener() {
+            private fun isCurrent(webSocket: WebSocket): Boolean =
+                synchronized(lock) { !closedByCaller && activeSocket === webSocket }
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                open = true
+                synchronized(lock) {
+                    if (closedByCaller || activeSocket !== webSocket) {
+                        runCatching { webSocket.cancel() }
+                        return
+                    }
+                    open = true
+                }
                 val hello = JSONObject().apply {
                     put("type", "hello")
                     put("client", "voxbox-android")
-                    put("version", "0.1.0")
+                    put("version", "0.2.0")
+                    put("results", true)
                     put("route", route)
                     if (config.token.isNotBlank()) put("token", config.token)
                 }
@@ -50,6 +60,7 @@ class VoxboxWsClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (!isCurrent(webSocket)) return
                 val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
                 if (obj.optString("type") == "ping") {
                     val pong = JSONObject().apply {
@@ -63,48 +74,95 @@ class VoxboxWsClient(
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (!isCurrent(webSocket)) return
                 val decoded = PcmFraming.decode(bytes.toByteArray())
                 listener.onAudioFrame(decoded)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                open = false
-                webSocket.close(1000, null)
+                synchronized(lock) {
+                    if (activeSocket === webSocket) {
+                        open = false
+                    }
+                }
+                runCatching { webSocket.close(1000, null) }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                open = false
-                listener.onClosed(reason.ifBlank { "closed:$code" })
+                val shouldNotify = synchronized(lock) {
+                    if (activeSocket !== webSocket) return@synchronized false
+                    open = false
+                    activeSocket = null
+                    !closedByCaller
+                }
+                if (shouldNotify) {
+                    listener.onClosed(if (code == 4401) "pair required" else "closed:$code")
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                open = false
-                listener.onClosed(t.message ?: t.javaClass.simpleName)
+                val shouldNotify = synchronized(lock) {
+                    if (activeSocket !== webSocket) return@synchronized false
+                    open = false
+                    activeSocket = null
+                    !closedByCaller
+                }
+                if (shouldNotify) {
+                    val pairingError = t is javax.net.ssl.SSLPeerUnverifiedException ||
+                        t is javax.net.ssl.SSLHandshakeException || response?.code == 401
+                    listener.onClosed(if (pairingError) "pair required" else t.javaClass.simpleName)
+                }
             }
-        })
+        }
+
+        val previous: WebSocket?
+        synchronized(lock) {
+            previous = activeSocket
+            closedByCaller = false
+            open = false
+            activeSocket = client.newWebSocket(req, wsListener)
+        }
+        if (previous != null) {
+            runCatching { previous.cancel() }
+        }
     }
 
-    fun sendJson(obj: JSONObject): Boolean {
-        val ws = socket
-        return if (open && ws != null) ws.send(obj.toString()) else false
+    open fun sendJson(obj: JSONObject): Boolean = sendRawJson(obj.toString())
+
+    open fun sendRawJson(raw: String): Boolean {
+        val ws = synchronized(lock) {
+            if (open && !closedByCaller) activeSocket else null
+        }
+        return ws?.send(raw) == true
     }
 
-    fun sendRawJson(raw: String): Boolean {
-        val ws = socket
-        return if (open && ws != null) ws.send(raw) else false
-    }
-
-    fun sendAudioPcm(pcm: ByteArray, length: Int = pcm.size, sampleRate: Int = 16000): Boolean {
-        val ws = socket
-        if (!open || ws == null || length <= 0) return false
+    open fun sendAudioPcm(pcm: ByteArray, length: Int = pcm.size, sampleRate: Int = 16000): Boolean {
+        if (length <= 0) return false
+        val ws = synchronized(lock) {
+            if (open && !closedByCaller) activeSocket else null
+        } ?: return false
         val framed = PcmFraming.encode(pcm, length, PcmFraming.TAG_CLIENT_PCM, sampleRate)
         return ws.send(framed.toByteString(0, framed.size))
     }
 
-    fun close() {
-        open = false
-        val ws = socket
-        socket = null
-        runCatching { ws?.close(1000, "client_stop") }
+    open fun close(immediate: Boolean = false) {
+        val ws = synchronized(lock) {
+            closedByCaller = true
+            open = false
+            val current = activeSocket
+            activeSocket = null
+            current
+        }
+        if (ws != null) {
+            runCatching {
+                if (immediate) ws.cancel() else ws.close(1000, "client_stop")
+            }
+        }
+    }
+
+    companion object {
+        fun buildClient(config: PairingConfig): OkHttpClient = TofuPinning.buildOkHttpClient(
+            config.fingerprintSha256.takeIf { config.tls && it.isNotBlank() }
+        )
     }
 }

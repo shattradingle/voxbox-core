@@ -208,3 +208,18 @@ async def test_tier1_respects_abort_signal() -> None:
         res = await tier1.complete(BrainContext(transcript="hello", abort_signal=sig))
         assert res.aborted is True
         assert res.spoken == ""
+
+
+@pytest.mark.asyncio
+async def test_local_ollama_disables_reasoning_for_spoken_turns():
+    def handler(request):
+        assert json.loads(request.content)["reasoning_effort"] == "none"
+        assert "reasoning" not in json.loads(request.content)
+        delta = {"choices":[{"delta":{"content":"Seven."}}]}
+        return httpx.Response(200, content=f"data: {json.dumps(delta)}\n\ndata: [DONE]\n\n".encode())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = ProviderEndpoint(name="ollama", base_url="http://localhost/v1", model="local")
+        answer = await Tier1Client(providers=[provider],http_client=client).complete(
+            BrainContext(transcript="three plus four"))
+        assert answer.spoken == "Seven."

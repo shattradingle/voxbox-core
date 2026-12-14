@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import re
 import time
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from voxbox.brain.speech_gate import gateForSpeech
+from voxbox.brain.trips import Trips
 from voxbox.brain.types import BrainContext, BrainResult
 from voxbox.mcp.builtin.timers import TimerStore
 from voxbox.mcp.host import MCPHost
@@ -129,6 +131,7 @@ class Tier0Router:
         dash_bus: DashBus | None = None,
         now_dt_fn: Callable[[], dt.datetime] | None = None,
     ) -> None:
+        self.trips = Trips()
         self.timer_store = timer_store or TimerStore()
         self.mcp_host = mcp_host
         self.dash_bus = dash_bus
@@ -234,32 +237,49 @@ class Tier0Router:
             return Tier0Result(intent=f"mode_{cmd}", spoken=spoken, full_text=spoken, action=cmd)
         return None
 
+    def _geo_intent(self, norm: str) -> tuple[str | None, dict[str, Any]]:
+        if follow := self.trips.followup(norm):
+            return follow
+        if m := _HOW_FAR_RE.match(norm):
+            return "how_far", {"destination": (m.group("dest") or m.group("place")).strip()}
+        if _WHERE_AM_I_RE.match(norm):
+            return "get_current_location", {}
+        if m := _ROUTE_RE.match(norm):
+            mode = "drive" if "driv" in norm.lower() else ("cycle" if "cycl" in norm.lower() else "walk")
+            return "route", {"destination": m.group("dest").strip(), "mode": mode}
+        if m := _TRANSIT_RE.match(norm):
+            return "transit", {"destination": m.group("dest").strip()}
+        return None, {}
+
     async def _handle_quick_geo(self, norm: str, speculative: bool) -> Tier0Result | None:
         if self.mcp_host is None:
             return None
-        tool_name: str | None = None
-        args: dict[str, Any] = {}
-        if m := _HOW_FAR_RE.match(norm):
-            tool_name = "how_far"
-            args = {"destination": (m.group("dest") or m.group("place")).strip()}
-        elif _WHERE_AM_I_RE.match(norm):
-            tool_name = "get_current_location"
-        elif m := _ROUTE_RE.match(norm):
-            tool_name = "route"
-            mode = "drive" if "driv" in norm.lower() else ("cycle" if "cycl" in norm.lower() else "walk")
-            args = {"destination": m.group("dest").strip(), "mode": mode}
-        elif m := _TRANSIT_RE.match(norm):
-            tool_name = "transit"
-            args = {"destination": m.group("dest").strip()}
-
-        if tool_name is None or not self.mcp_host.has_tool(tool_name):
+        if not speculative and (msg := self.trips.command(norm)):
+            return Tier0Result(intent="trip", spoken=msg, full_text=msg)
+        tool_name, args = self._geo_intent(norm)
+        if tool_name is None:
             return None
-        res = await self.mcp_host.call_tool(tool_name, args, speculative=speculative)
+        if "destination" in args and not args["destination"]:
+            return Tier0Result(intent="trip", spoken="Where are you heading?", full_text="")
+        if not self.mcp_host.has_tool(tool_name):
+            return Tier0Result(intent="trip", spoken="Maps are unavailable.", full_text="")
+        if not speculative and (origin := await self.trips.origin()):
+            args["origin"] = origin
+        try:
+            async with asyncio.timeout(8):
+                res = await self.mcp_host.call_tool(tool_name, args, speculative=speculative)
+        except (TimeoutError, OSError, RuntimeError):
+            return Tier0Result(intent="trip", spoken="Maps didn't respond. Try again.", full_text="")
+        if not speculative and "destination" in args:
+            self.trips.remember(args["destination"], res)
+        summary = self.trips.spoken(res.summary)
+        if "destination" in args and self.trips.label and re.match(r"^-?\d+\.\d+,", args["destination"]):
+            summary = summary.replace(args["destination"], self.trips.label)
         card = self._emit_card(res.card)
         return Tier0Result(
             intent="quick_geo",
-            spoken=res.summary,
-            full_text=res.summary,
+            spoken=summary,
+            full_text=summary,
             card=card,
         )
 

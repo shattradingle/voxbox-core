@@ -15,6 +15,8 @@ import httpx
 from voxbox.brain.speech_gate import gateForSpeech
 from voxbox.brain.tier1 import (
     DEFAULT_FAST_PROVIDERS,
+    _await_with_abort,
+    approval_denied_tool_result,
     build_messages,
     parse_tool_arguments,
     stream_with_failover,
@@ -22,7 +24,11 @@ from voxbox.brain.tier1 import (
 from voxbox.brain.types import BrainContext, BrainResult
 from voxbox.config import ProviderEndpoint
 from voxbox.mcp.host import MCPHost
-from voxbox.mcp.safety import SpeculativeSideEffectError
+from voxbox.mcp.safety import (
+    ApprovalRequiredError,
+    ApprovalVerificationError,
+    SpeculativeSideEffectError,
+)
 from voxbox.protocol.bus import AbortSignal, DashBus
 from voxbox.protocol.frames import CardFrame
 
@@ -81,29 +87,6 @@ class LoopGuard:
         return count >= self.max_identical
 
 
-async def _await_with_abort(coro: Any, abort_signal: AbortSignal | None) -> tuple[bool, Any]:
-    """Run an awaitable while racing against AbortSignal, cancelling cleanly on abort."""
-    if abort_signal is None:
-        return False, await coro
-    if abort_signal.is_set():
-        coro.close()
-        return True, None
-
-    work_task: asyncio.Task[Any] = asyncio.create_task(coro)
-    abort_task: asyncio.Task[str] = asyncio.create_task(abort_signal.wait())
-    done, pending = await asyncio.wait(
-        {work_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
-    )
-    for task in pending:
-        task.cancel()
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
-
-    if abort_task in done and work_task not in done:
-        return True, None
-    return False, work_task.result()
-
-
 class Tier2Agent:
     """Async multi-step deep agent with FillerBank, LoopGuard, AbortSignal, and DashBus cards."""
 
@@ -150,6 +133,7 @@ class Tier2Agent:
         ctx: BrainContext,
         guard: LoopGuard,
         tool_log: list[dict[str, Any]],
+        foreground: bool = True,
     ) -> tuple[bool, bool, list[dict[str, Any]]]:
         """Run tool calls for one step. Returns (aborted, loop_tripped, tool_messages)."""
         tool_messages: list[dict[str, Any]] = []
@@ -169,14 +153,22 @@ class Tier2Agent:
                     "summary": "No MCP host connected.",
                 }
             else:
-                aborted, res = await _await_with_abort(
-                    self.mcp_host.call_tool(name, args, speculative=ctx.speculative),
-                    ctx.abort_signal,
-                )
-                if aborted:
-                    return True, False, tool_messages
-                res_dict = res.to_dict()
-                self._publish_progress_card(name, res.summary)
+                call_kwargs: dict[str, Any] = {"speculative": ctx.speculative}
+                if not foreground:
+                    call_kwargs["foreground"] = False
+                try:
+                    aborted, res = await _await_with_abort(
+                        self.mcp_host.call_tool(name, args, **call_kwargs),
+                        ctx.abort_signal,
+                    )
+                except (ApprovalRequiredError, ApprovalVerificationError) as exc:
+                    res_dict = approval_denied_tool_result(name, exc)
+                    self._publish_progress_card(name, str(exc))
+                else:
+                    if aborted:
+                        return True, False, tool_messages
+                    res_dict = res.to_dict()
+                    self._publish_progress_card(name, res.summary)
 
             tool_log.append({"name": name, "args": args, "result": res_dict})
             tool_messages.append(
@@ -214,6 +206,7 @@ class Tier2Agent:
         guard: LoopGuard,
         tool_log: list[dict[str, Any]],
         on_delta: Callable[[str], Any] | None,
+        foreground: bool = True,
     ) -> tuple[str, str, str, float, bool, bool]:
         final_text = ""
         provider_used = ""
@@ -246,7 +239,11 @@ class Tier2Agent:
                 {"role": "assistant", "content": outcome.text, "tool_calls": outcome.tool_calls}
             )
             aborted, loop_tripped, tool_msgs = await self._execute_tool_step(
-                outcome.tool_calls, ctx=ctx, guard=guard, tool_log=tool_log
+                outcome.tool_calls,
+                ctx=ctx,
+                guard=guard,
+                tool_log=tool_log,
+                foreground=foreground,
             )
             if aborted:
                 return final_text, provider_used, model_used, first_ttft_ms, True, False
@@ -268,12 +265,18 @@ class Tier2Agent:
         *,
         on_filler: Callable[[str], Any] | None = None,
         on_delta: Callable[[str], Any] | None = None,
+        foreground: bool = True,
     ) -> BrainResult:
         """Execute a multi-step tool-calling turn with filler timer, LoopGuard, and AbortSignal."""
         t0 = time.perf_counter()
         if ctx.abort_signal is not None and ctx.abort_signal.is_set():
             return BrainResult(tier=2, spoken="", full_text="", aborted=True)
 
+        eff_foreground = (
+            foreground
+            and bool(getattr(ctx, "foreground", True))
+            and not bool(getattr(ctx, "background", False))
+        )
         messages = build_messages(ctx, default_system=DEFAULT_TIER2_SYSTEM_PROMPT)
         openai_tools = self.mcp_host.list_openai_tools() if self.mcp_host is not None else None
         guard = LoopGuard(max_identical=self.max_identical_calls)
@@ -286,20 +289,14 @@ class Tier2Agent:
             )
         )
         try:
-            (
-                final_text,
-                provider_used,
-                model_used,
-                first_ttft_ms,
-                aborted,
-                loop_tripped,
-            ) = await self._run_agent_loop(
+            final_text, provider_used, model_used, first_ttft_ms, aborted, loop_tripped = await self._run_agent_loop(
                 ctx,
                 messages,
                 openai_tools=openai_tools or None,
                 guard=guard,
                 tool_log=tool_log,
                 on_delta=on_delta,
+                foreground=eff_foreground,
             )
         finally:
             filler_task.cancel()

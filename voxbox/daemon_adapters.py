@@ -56,6 +56,9 @@ class RealFrontendAdapter:
             voiceprint_path=settings.voiceprint_path,
         )
 
+    def reset(self) -> None:
+        self._frontend.reset()
+
     def process(self, pcm_16k_int16: bytes) -> FrontendEvent:
         ev = self._frontend.process(pcm_16k_int16)
         audio = ev.audio_16k

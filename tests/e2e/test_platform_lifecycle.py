@@ -581,7 +581,7 @@ def test_self_harness_start_daemon_tolerates_http_exception(
     monkeypatch.setattr(harness, "require_voxbox", lambda *_a, **_kw: None)
     monkeypatch.setattr(harness, "resolve_cli_command", lambda _args: [sys.executable, str(daemon_script), str(harness.daemon_port)])
     try:
-        daemon = harness.start_daemon(ready_timeout=8.0)
+        daemon = harness.start_daemon(ready_timeout=8.0, tls=False)
         assert daemon.is_running()
         assert harness.http_get("/health").status == 200
     finally:

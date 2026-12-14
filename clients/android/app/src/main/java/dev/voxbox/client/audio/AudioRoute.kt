@@ -1,11 +1,15 @@
 package dev.voxbox.client.audio
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import androidx.core.content.ContextCompat
 
 /**
  * Audio output route detection and headset communication device selector.
@@ -16,13 +20,17 @@ object AudioRoute {
 
     private const val TYPE_BLE_HEADSET = 26
     private const val TYPE_BLE_SPEAKER = 27
+    private const val TYPE_BLE_BROADCAST = 30
 
     class Watcher(
+        private val appCtx: Context,
         private val audioManager: AudioManager,
         private val callback: AudioDeviceCallback,
+        private val noisyReceiver: BroadcastReceiver?,
     ) {
         fun stop() {
             runCatching { audioManager.unregisterAudioDeviceCallback(callback) }
+            noisyReceiver?.let { r -> runCatching { appCtx.unregisterReceiver(r) } }
         }
     }
 
@@ -40,7 +48,21 @@ object AudioRoute {
         AudioDeviceInfo.TYPE_USB_DEVICE,
         AudioDeviceInfo.TYPE_HEARING_AID,
         TYPE_BLE_HEADSET -> true
-        TYPE_BLE_SPEAKER -> false
+        TYPE_BLE_SPEAKER,
+        TYPE_BLE_BROADCAST -> false
+        else -> false
+    }
+
+    private fun isKnownSpeakerType(type: Int): Boolean = when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+        TYPE_BLE_SPEAKER,
+        TYPE_BLE_BROADCAST,
+        AudioDeviceInfo.TYPE_LINE_ANALOG,
+        AudioDeviceInfo.TYPE_LINE_DIGITAL,
+        AudioDeviceInfo.TYPE_AUX_LINE,
+        AudioDeviceInfo.TYPE_HDMI,
+        AudioDeviceInfo.TYPE_HDMI_ARC -> true
         else -> false
     }
 
@@ -50,6 +72,7 @@ object AudioRoute {
             val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             if (outputs.any { isEarType(it.type) }) return HEADPHONES
             val byName = outputs.any { d ->
+                if (isKnownSpeakerType(d.type)) return@any false
                 val name = d.productName?.toString()?.lowercase().orEmpty()
                 name.contains("headphone") || name.contains("earbud") ||
                     name.contains("airpod") || name.contains("buds")
@@ -76,6 +99,21 @@ object AudioRoute {
         }.getOrNull()
     }
 
+    fun findPlaybackHeadphone(context: Context): AudioDeviceInfo? {
+        return runCatching {
+            val am = audioManager(context) ?: return null
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            outputs.firstOrNull { it.type == TYPE_BLE_HEADSET }
+                ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+                ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+                ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES }
+                ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+                ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_HEARING_AID }
+                ?: outputs.firstOrNull { isEarType(it.type) }
+        }.getOrNull()
+    }
+
     fun hasBluetoothOutput(context: Context): Boolean {
         return runCatching {
             val am = audioManager(context) ?: return false
@@ -89,17 +127,37 @@ object AudioRoute {
 
     fun watch(context: Context, onRouteChanged: (String) -> Unit): Watcher? {
         return runCatching {
-            val am = audioManager(context) ?: return null
+            val appCtx = context.applicationContext ?: context
+            val am = audioManager(appCtx) ?: return null
             val handler = Handler(Looper.getMainLooper())
             val cb = object : AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = fire()
                 override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) = fire()
                 private fun fire() {
-                    handler.post { runCatching { onRouteChanged(current(context)) } }
+                    handler.post { runCatching { onRouteChanged(current(appCtx)) } }
                 }
             }
             am.registerAudioDeviceCallback(cb, handler)
-            Watcher(am, cb)
+
+            val noisy = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                        // Becoming noisy means headphones disconnected -> report speaker immediately.
+                        runCatching { onRouteChanged(SPEAKER) }
+                    }
+                }
+            }
+            val registeredNoisy = runCatching {
+                ContextCompat.registerReceiver(
+                    appCtx,
+                    noisy,
+                    IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+                noisy
+            }.getOrNull()
+
+            Watcher(appCtx, am, cb, registeredNoisy)
         }.getOrNull()
     }
 }

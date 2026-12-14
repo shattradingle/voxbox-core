@@ -67,6 +67,9 @@ def word_overlap_ratio(asr_norm: str, spoken_norm: str) -> float:
     return matched / float(len(asr_tokens))
 
 
+DEFAULT_ECHO_TAIL_MS = 1200.0
+
+
 @dataclass(frozen=True)
 class EchoDecision:
     drop: bool
@@ -83,13 +86,16 @@ class EchoGate:
         substring_min_chars: int = 6,
         drop_backchannels: bool = True,
         backchannels: frozenset[str] | None = None,
-        echo_tail_ms: float = 0.0,
+        echo_tail_ms: float = DEFAULT_ECHO_TAIL_MS,
     ) -> None:
         self.overlap_threshold = float(overlap_threshold)
         self.substring_min_chars = int(substring_min_chars)
         self.drop_backchannels = bool(drop_backchannels)
         self.backchannels = backchannels if backchannels is not None else DEFAULT_BACKCHANNELS
         self.echo_tail_ms = float(echo_tail_ms)
+        self.reset()
+
+    def reset(self) -> None:
         self._last_spoken = ""
         self._playback_active = False
         self._playback_ended_ms: float | None = None
@@ -115,10 +121,10 @@ class EchoGate:
         playback_active: bool,
     ) -> EchoDecision:
         asr_norm = normalize_text(asr_text)
-        spoken_norm = normalize_text(last_spoken)
+        spoken_norm = normalize_text(last_spoken or self._last_spoken)
         overlap = word_overlap_ratio(asr_norm, spoken_norm)
 
-        active = playback_active or self._in_echo_tail()
+        active = bool(playback_active) or self._playback_active or self._in_echo_tail()
         if not active:
             return EchoDecision(drop=False, overlap=overlap, reason="playback_inactive")
 

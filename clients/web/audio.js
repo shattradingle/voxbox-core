@@ -5,6 +5,52 @@
   const BINARY_MAGIC_1 = 0x50; // 'P'
 
   function createAudioController(state, els, hooks) {
+    const queued = new Set();
+    let output = null;
+    let cursor = 0;
+    let finishedTurn = null;
+    let micRequest = 0;
+
+    function interrupt() {
+      finishedTurn = null;
+      for (const source of queued) {
+        source.onended = null;
+        source.stop();
+      }
+      queued.clear();
+      cursor = 0;
+    }
+
+    function mute() {
+      interrupt();
+      if (output) output.close();
+      output = null;
+      els.soundBtn.textContent = "Sound off";
+      els.soundBtn.setAttribute("aria-pressed", "false");
+    }
+
+    async function toggleSound() {
+      if (output) return mute();
+      try {
+        output = new AudioContext();
+        await output.resume();
+        if (!output) return;
+        els.soundBtn.textContent = "Sound on";
+        els.soundBtn.setAttribute("aria-pressed", "true");
+      } catch {
+        mute();
+        els.soundBtn.textContent = "Retry sound";
+      }
+    }
+
+    function finish(turnId) {
+      finishedTurn = turnId;
+      if (queued.size || !finishedTurn) return;
+      hooks.sendJson({ type: "playback_done", turn_id: finishedTurn });
+      finishedTurn = null;
+      hooks.setVoiceState("listening");
+    }
+
     function pushWaveLevel(rms) {
       const clamped = Math.max(0.02, Math.min(1.0, rms));
       state.waveSamples[state.waveIdx % state.waveSamples.length] = clamped;
@@ -15,21 +61,41 @@
       const bytes = new Uint8Array(arrayBuf);
       let offset = 0;
       if (bytes.length >= 4 && bytes[0] === BINARY_MAGIC_0 && bytes[1] === BINARY_MAGIC_1) {
+        if (bytes[2] !== 2) return;
         offset = 4;
       }
       const view = new DataView(arrayBuf, offset);
       const samples = Math.floor(view.byteLength / 2);
       if (samples <= 0) return;
+      const rate = offset ? [16000, 24000, 22050, 48000][bytes[3]] : 16000;
+      if (!rate) return;
+      const buffer = output?.state === "running" ? output.createBuffer(1, samples, rate) : null;
+      const channel = buffer?.getChannelData(0);
       let sumSq = 0;
       for (let i = 0; i < samples; i += 1) {
         const s = view.getInt16(i * 2, true) / 32768.0;
+        if (channel) channel[i] = s;
         sumSq += s * s;
+      }
+      if (buffer) {
+        const source = output.createBufferSource();
+        source.buffer = buffer;
+        source.connect(output.destination);
+        queued.add(source);
+        source.onended = () => {
+          queued.delete(source);
+          if (finishedTurn) finish(finishedTurn);
+        };
+        cursor = Math.max(cursor, output.currentTime);
+        source.start(cursor);
+        cursor += buffer.duration;
       }
       const rms = Math.sqrt(sumSq / samples);
       pushWaveLevel(Math.max(0.18, rms * 3.2));
     }
 
     function stopMic() {
+      micRequest += 1;
       state.micActive = false;
       if (state.audioProcessor) {
         state.audioProcessor.disconnect();
@@ -59,6 +125,9 @@
         hooks.setVoiceState("listening");
         return;
       }
+      const request = ++micRequest;
+      const socket = state.ws;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -68,10 +137,17 @@
             noiseSuppression: true,
           },
         });
+        if (request !== micRequest || socket !== state.ws || socket.readyState !== WebSocket.OPEN) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        state.mediaStream = stream;
         const ctx = new AudioContext({ sampleRate: 16000 });
+        state.audioCtx = ctx;
         const src = ctx.createMediaStreamSource(stream);
         const proc = ctx.createScriptProcessor(512, 1, 1);
         proc.onaudioprocess = (ev) => {
+          if (request !== micRequest || socket !== state.ws) return;
           const input = ev.inputBuffer.getChannelData(0);
           const out = new ArrayBuffer(4 + input.length * 2);
           const u8 = new Uint8Array(out);
@@ -93,13 +169,11 @@
         };
         src.connect(proc);
         proc.connect(ctx.destination);
-        state.mediaStream = stream;
-        state.audioCtx = ctx;
         state.audioProcessor = proc;
         state.micActive = true;
         hooks.setVoiceState("listening");
       } catch (_) {
-        hooks.setVoiceState("listening");
+        if (request === micRequest) stopMic();
       }
     }
 
@@ -136,6 +210,7 @@
     }
 
     return {
+      interrupt, mute, toggleSound, finish,
       pushWaveLevel,
       handleBinaryPcm,
       toggleMic,

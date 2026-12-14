@@ -180,6 +180,7 @@ class VoxboxHarness:
         self.workspace = workspace
         self.overlay_dir = overlay_dir
         self.daemon_host = daemon_host
+        self._tls = True
         self.daemon_port = daemon_port if daemon_port is not None else allocate_free_port(daemon_host)
         if self.daemon_port in RESERVED_R7_PORTS:
             raise ValueError(f"Daemon port {self.daemon_port} collides with RESERVED_R7_PORTS")
@@ -262,7 +263,7 @@ class VoxboxHarness:
             raise AssertionError(f"CLI failed ({result.returncode}): {cmd}\n{result.stdout}\n{result.stderr}")
         return result
 
-    def start_daemon(self, extra_args: Sequence[str] | None = None, ready_timeout: float = 15.0, health_path: str = "/health", env_overrides: dict[str, str] | None = None) -> DaemonProcess:
+    def start_daemon(self, extra_args: Sequence[str] | None = None, ready_timeout: float = 15.0, health_path: str = "/health", env_overrides: dict[str, str] | None = None, *, tls: bool = True) -> DaemonProcess:
         self.require_voxbox("daemon startup", module="voxbox.daemon")
         if self.daemon_port in RESERVED_R7_PORTS:
             raise ValueError(f"Refusing to bind reserved R7 port {self.daemon_port}")
@@ -270,8 +271,9 @@ class VoxboxHarness:
         log_path = self.workspace.root / f"daemon_{self.daemon_port}.log"
         with log_path.open("wb") as log_fh:
             proc = subprocess.Popen(cmd, cwd=str(self.workspace.root), env=self.build_env(env_overrides), stdout=log_fh, stderr=subprocess.STDOUT)
-        base_url = f"https://{self.daemon_host}:{self.daemon_port}"
-        daemon = DaemonProcess(proc, self.daemon_host, self.daemon_port, base_url, f"wss://{self.daemon_host}:{self.daemon_port}/ws", log_path)
+        self._tls = tls
+        base_url = f"{'https' if tls else 'http'}://{self.daemon_host}:{self.daemon_port}"
+        daemon = DaemonProcess(proc, self.daemon_host, self.daemon_port, base_url, f"{'wss' if self._tls else 'ws'}://{self.daemon_host}:{self.daemon_port}/ws", log_path)
         self._daemons.append(daemon)
         deadline = time.monotonic() + ready_timeout
         while time.monotonic() < deadline:
@@ -288,20 +290,26 @@ class VoxboxHarness:
         daemon.stop()
         raise RuntimeError(f"Daemon failed to become ready within {ready_timeout}s:\n{daemon.read_logs()[-1500:]}")
 
-    def _daemon_tls(self) -> ssl.SSLContext:
+    def _daemon_tls(self) -> ssl.SSLContext | None:
         cert = self.workspace.data_dir / "certs" / "voxbox-cert.pem"
+        if not self._tls or not cert.exists():
+            return None
         return ssl.create_default_context(cafile=str(cert))
 
     def http_get(self, path_or_url: str, headers: dict[str, str] | None = None, timeout: float = 10.0) -> HTTPResponse:
+        if not self._tls and path_or_url.startswith("/"):
+            path_or_url = f"http://{self.daemon_host}:{self.daemon_port}{path_or_url}"
         return _http_request(self.daemon_host, self.daemon_port, "GET", path_or_url, headers=headers, timeout=timeout, context=self._daemon_tls())
 
     def http_post_json(self, path_or_url: str, payload: Any, headers: dict[str, str] | None = None, timeout: float = 10.0) -> HTTPResponse:
         merged = {"Content-Type": "application/json", **(headers or {})}
+        if not self._tls and path_or_url.startswith("/"):
+            path_or_url = f"http://{self.daemon_host}:{self.daemon_port}{path_or_url}"
         return _http_request(self.daemon_host, self.daemon_port, "POST", path_or_url, data=json.dumps(payload).encode("utf-8"), headers=merged, timeout=timeout, context=self._daemon_tls())
 
     def ws_connect(self, path_or_url: str = "/ws", headers: dict[str, str] | None = None, timeout: float = 10.0, ssl_context: ssl.SSLContext | None = None) -> PureStdlibWebSocket:
-        url = path_or_url if path_or_url.startswith(("ws://", "wss://")) else f"wss://{self.daemon_host}:{self.daemon_port}{path_or_url}"
-        ws = PureStdlibWebSocket.connect(url, headers=headers, timeout=timeout, ssl_context=ssl_context or self._daemon_tls())
+        url = path_or_url if path_or_url.startswith(("ws://", "wss://")) else f"{'wss' if self._tls else 'ws'}://{self.daemon_host}:{self.daemon_port}{path_or_url}"
+        ws = PureStdlibWebSocket.connect(url, headers=headers, timeout=timeout, ssl_context=ssl_context or (self._daemon_tls() if url.startswith("wss://") else None))
         self._websockets.append(ws)
         return ws
 

@@ -46,7 +46,7 @@ class AlarmRecord:
 
 def format_duration_words(seconds: int) -> str:
     if seconds < 60:
-        return f"{seconds} seconds"
+        return f"{seconds} second" + ("s" if seconds != 1 else "")
     mins, rem = divmod(seconds, 60)
     hours, mins = divmod(mins, 60)
     parts: list[str] = []

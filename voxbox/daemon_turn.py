@@ -8,155 +8,76 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Any
 
+from voxbox.brain.speech_gate import redact_secrets
+from voxbox.brain.stream_client import EmptyStreamError, ProviderUnavailableError
+from voxbox.daemon_adapters import RealSTTAdapter
 from voxbox.daemon_factory import read_rss_mb
-from voxbox.daemon_types import ApprovalDecision, TurnMetrics
+from voxbox.daemon_types import BrainReply, TurnMetrics
 from voxbox.protocol.bus import AbortSignal
 from voxbox.protocol.frames import (
-    ApprovalRequestFrame,
-    ApprovalResponseFrame,
-    CardFrame,
-    InterruptionFrame,
     MetricsFrame,
     TTSAudioFrame,
 )
-from voxbox.protocol.transport_ws import BinaryAudioFrame, StreamDirection
+from voxbox.protocol.transport_ws import BinaryAudioFrame
 
 if TYPE_CHECKING:
     from voxbox.daemon import VoxboxDaemon
 
+from voxbox.daemon_playback import (
+    BARGE_IN_MIN_FRAMES,
+    BARGE_IN_MIN_MS,
+    _call_echo_hook,
+    _cancel_playback_timeout,
+    _clear_playback_state,
+    _reset_barge_in_gate,
+    _schedule_playback_fallback,
+    _session_dict,
+    _trim_lead_in,
+    broadcast_audio,
+    broadcast_control,
+    publish_card,
+    trigger_barge_in,
+)
+from voxbox.daemon_playback import cleanup_session as cleanup_session
+from voxbox.daemon_playback import finish_playback as finish_playback
+from voxbox.daemon_playback import request_approval as request_approval
+from voxbox.daemon_playback import resolve_approval as resolve_approval
+
 logger = logging.getLogger(__name__)
 
 
-async def broadcast_control(daemon: VoxboxDaemon, payload: dict[str, Any]) -> None:
-    await daemon.gateway.broadcast_json(payload)
-    if daemon.components.livekit is not None and daemon.components.livekit.running:
-        await daemon.components.livekit.send_control_out(payload)
-
-
-async def broadcast_audio(daemon: VoxboxDaemon, pcm: bytes, sample_rate: int = 16000) -> None:
-    await daemon.gateway.broadcast_audio(
-        pcm, sample_rate=sample_rate, direction=StreamDirection.SERVER_PCM
+def _should_background_stt(daemon: VoxboxDaemon) -> bool:
+    return isinstance(daemon.components.stt, RealSTTAdapter) or bool(
+        daemon.gateway.active_session_ids
     )
-    if daemon.components.livekit is not None and daemon.components.livekit.running:
-        await daemon.components.livekit.send_audio_out(pcm, sample_rate=sample_rate)
 
 
-async def publish_card(daemon: VoxboxDaemon, card: dict[str, Any]) -> CardFrame:
-    """Publish a rich CardFrame via DashBus and broadcast to connected clients."""
-    frame = CardFrame(
-        id=str(card.get("id") or f"card-{secrets.token_hex(4)}"),
-        kind=str(card.get("kind", "info")),
-        title=str(card.get("title", "")),
-        summary=str(card.get("summary", "")),
-        payload=dict(card.get("payload", {})),
-        actions=list(card.get("actions", [])),
-        turn_id=daemon._current_turn_id or None,
-    )
-    daemon.dash_bus.publish(frame)
-    await broadcast_control(
-        daemon,
-        {
-            "type": "card",
-            "id": frame.id,
-            "kind": frame.kind,
-            "title": frame.title,
-            "summary": frame.summary,
-            "payload": frame.payload,
-            "actions": frame.actions,
-        },
-    )
-    return frame
+def _dispatch_stt(
+    daemon: VoxboxDaemon, session_id: str, utterance_pcm: bytes, vad_ms: float
+) -> asyncio.Task[None]:
+    stt_tasks = _session_dict(daemon, "_stt_tasks")
+    session_tasks = stt_tasks.setdefault(session_id, set())
+    # Preserve dictated sentence order without holding up the socket reader.
+    lock = _session_dict(daemon, "_recognition_locks").setdefault(session_id, asyncio.Lock())
 
+    async def recognize() -> None:
+        async with lock:
+            await _transcribe_and_dispatch(daemon, session_id, utterance_pcm, vad_ms=vad_ms)
 
-async def request_approval(
-    daemon: VoxboxDaemon,
-    approval_id: str,
-    tool: str,
-    summary: str,
-    sha256: str = "",
-    timeout_s: float = 60.0,
-) -> ApprovalDecision:
-    """Emit an ApprovalRequestFrame to FrameBus + clients and await approve/deny."""
-    fut: asyncio.Future[ApprovalDecision] = asyncio.get_running_loop().create_future()
-    daemon._pending_approvals[approval_id] = fut
-    expires_at = time.time() + timeout_s
-    daemon.frame_bus.put_nowait(
-        ApprovalRequestFrame(
-            id=approval_id,
-            tool_name=tool,
-            summary=summary,
-            token_hash=sha256,
-            expires_at=expires_at,
-            turn_id=daemon._current_turn_id or None,
-        )
-    )
-    await broadcast_control(
-        daemon,
-        {
-            "type": "approval_request",
-            "approval_id": approval_id,
-            "tool": tool,
-            "summary": summary,
-            "sha256": sha256,
-            "expires_at": int(expires_at),
-        },
-    )
-    try:
-        return await asyncio.wait_for(fut, timeout=timeout_s)
-    except TimeoutError:
-        return ApprovalDecision(approval_id=approval_id, approved=False, timed_out=True)
-    finally:
-        daemon._pending_approvals.pop(approval_id, None)
+    task = asyncio.create_task(recognize())
+    session_tasks.add(task)
 
+    def _on_done(done_task: asyncio.Task[None]) -> None:
+        session_tasks.discard(done_task)
+        if not session_tasks and stt_tasks.get(session_id) is session_tasks:
+            stt_tasks.pop(session_id, None)
+        if not done_task.cancelled():
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning("STT dispatch failed for session %s: %s", session_id, exc)
 
-async def resolve_approval(
-    daemon: VoxboxDaemon,
-    _session_id: str,
-    approval_id: str,
-    approved: bool,
-    token: str | None = None,
-) -> bool:
-    """Resolve a pending approval_request from Web HUD or Android."""
-    fut = daemon._pending_approvals.pop(approval_id, None)
-    if fut is None or fut.done():
-        return False
-    daemon.frame_bus.put_nowait(
-        ApprovalResponseFrame(
-            id=approval_id,
-            approved=approved,
-            token_hash=token or "",
-            turn_id=daemon._current_turn_id or None,
-        )
-    )
-    fut.set_result(ApprovalDecision(approval_id=approval_id, approved=approved, token=token))
-    await broadcast_control(
-        daemon,
-        {"type": "approval_response", "approval_id": approval_id, "approved": approved, "resolved": True},
-    )
-    return True
-
-
-async def trigger_barge_in(daemon: VoxboxDaemon, session_id: str, reason: str = "barge_in") -> int:
-    """Push InterruptionFrame (SYSTEM_PRIORITY=10), fire AbortSignal (<10 ms), flush playback."""
-    _ = session_id
-    daemon._last_barge_in_reason = reason
-    daemon._playback_active = False
-    flushed = daemon.frame_bus.put_nowait(
-        InterruptionFrame(
-            reason=reason,
-            spoken_prefix=daemon._last_spoken,
-            turn_id=daemon._current_turn_id or None,
-        )
-    )
-    daemon._abort_signal.abort(reason)
-    task = daemon._active_turn_task
-    if task is not None and not task.done():
-        task.cancel()
-    await broadcast_control(
-        daemon, {"type": "barge_in", "reason": reason, "turn_id": daemon._current_turn_id}
-    )
-    await broadcast_control(daemon, {"type": "state", "state": "listening"})
-    return flushed
+    task.add_done_callback(_on_done)
+    return task
 
 
 async def handle_audio_frame(
@@ -170,11 +91,32 @@ async def handle_audio_frame(
     speaker_verified = bool(getattr(fe, "speaker_verified", True))
     audio_chunk = bytes(getattr(fe, "audio_16k", frame.payload))
 
-    if daemon._playback_active and speech_active and speaker_verified:
-        await trigger_barge_in(daemon, session_id, reason="voice_barge_in")
-
     buf = daemon._audio_buffers.setdefault(session_id, bytearray())
     frame_ms = (len(audio_chunk) / max(1, daemon.config.sample_rate * 2)) * 1000.0
+    barge_frames = _session_dict(daemon, "_barge_in_frames")
+    barge_ms = _session_dict(daemon, "_barge_in_ms")
+
+    if daemon._playback_active:
+        if speech_active and speaker_verified:
+            frames = barge_frames.get(session_id, 0) + 1
+            ms = barge_ms.get(session_id, 0.0) + frame_ms
+            barge_frames[session_id] = frames
+            barge_ms[session_id] = ms
+            if frames >= BARGE_IN_MIN_FRAMES and ms >= BARGE_IN_MIN_MS:
+                _reset_barge_in_gate(daemon, session_id)
+                await trigger_barge_in(daemon, session_id, reason="voice_barge_in")
+            else:
+                buf.extend(audio_chunk)
+                _trim_lead_in(buf, daemon.config.sample_rate)
+                return
+        else:
+            _reset_barge_in_gate(daemon, session_id)
+            if not daemon._speech_started.get(session_id, False):
+                buf.clear()
+                return
+    else:
+        _reset_barge_in_gate(daemon, session_id)
+
     if speech_active and speaker_verified:
         daemon._speech_started[session_id] = True
         daemon._silence_ms[session_id] = 0.0
@@ -182,15 +124,15 @@ async def handle_audio_frame(
     elif daemon._speech_started.get(session_id, False):
         daemon._silence_ms[session_id] = daemon._silence_ms.get(session_id, 0.0) + frame_ms
         buf.extend(audio_chunk)
-
     else:
         # Retain the onset while VAD confirms speech, bounded to 300 ms of mono PCM16.
         if speaker_verified and not daemon._playback_active:
             buf.extend(audio_chunk)
-            del buf[: -(daemon.config.sample_rate * 2 * 300 // 1000)]
+            _trim_lead_in(buf, daemon.config.sample_rate)
         else:
             buf.clear()
         return
+
     decision = daemon.components.turn_detector.evaluate(
         bytes(buf), speech_active, daemon._silence_ms.get(session_id, 0.0)
     )
@@ -201,7 +143,10 @@ async def handle_audio_frame(
     buf.clear()
     daemon._speech_started[session_id] = False
     daemon._silence_ms[session_id] = 0.0
-    await _transcribe_and_dispatch(daemon, session_id, utterance_pcm, vad_ms=vad_ms)
+    if _should_background_stt(daemon):
+        _dispatch_stt(daemon, session_id, utterance_pcm, vad_ms=vad_ms)
+    else:
+        await _transcribe_and_dispatch(daemon, session_id, utterance_pcm, vad_ms=vad_ms)
 
 
 async def _transcribe_and_dispatch(
@@ -232,13 +177,19 @@ async def start_text_turn(
     transcript: str,
     vad_ms: float = 0.0,
     stt_ms: float = 0.0,
+    prepared: tuple[str | None] | None = None,
 ) -> asyncio.Task[None]:
     """Start a turn in a background task without blocking caller/WebSocket receive loop."""
-    if daemon._active_turn_task is not None and not daemon._active_turn_task.done():
+    if (
+        (daemon._active_turn_task is not None and not daemon._active_turn_task.done())
+        or getattr(daemon, "_playback_active", False)
+    ):
         await trigger_barge_in(daemon, session_id, reason="new_turn")
     daemon._abort_signal = daemon.frame_bus.reset_turn()
+    local = prepared[0] if prepared else (daemon.desk.local(transcript) if daemon.desk else None)
+    daemon._active_turn_session_id = session_id
     task = asyncio.create_task(
-        _run_turn(daemon, session_id, transcript, vad_ms=vad_ms, stt_ms=stt_ms)
+        _run_turn(daemon, session_id, transcript, vad_ms=vad_ms, stt_ms=stt_ms, local=local)
     )
     daemon._active_turn_task = task
     return task
@@ -255,11 +206,19 @@ def _query_memory(daemon: VoxboxDaemon, transcript: str) -> list[Any]:
 
 
 async def _stream_tts(
-    daemon: VoxboxDaemon, spoken_text: str, turn_id: str, abort_sig: AbortSignal
+    daemon: VoxboxDaemon,
+    spoken_text: str,
+    turn_id: str,
+    abort_sig: AbortSignal,
+    session_id: str = "",
 ) -> float:
     if not spoken_text or abort_sig.aborted:
         return 0.0
+    _cancel_playback_timeout(daemon)
     daemon._playback_active = True
+    daemon._playback_streaming = True
+    daemon._playback_turn_id = turn_id
+    daemon._playback_session_id = session_id
     await broadcast_control(daemon, {"type": "state", "state": "speaking"})
     tts_sample_rate = int(
         getattr(daemon.components.tts, "sample_rate", daemon.config.sample_rate)
@@ -267,21 +226,42 @@ async def _stream_tts(
     )
     t_tts = time.perf_counter()
     ttfa_ms = 0.0
-    first_chunk = True
+    total_pcm_bytes = 0
+    stream_failed = False
     try:
         async for chunk in daemon.components.tts.synthesize_stream(spoken_text, abort_sig):
             if abort_sig.aborted:
                 break
-            if first_chunk:
+            if not chunk:
+                continue
+            if total_pcm_bytes == 0:
                 ttfa_ms = (time.perf_counter() - t_tts) * 1000.0
-                first_chunk = False
-            if chunk:
-                daemon.frame_bus.put_nowait(
-                    TTSAudioFrame(pcm=chunk, sample_rate=tts_sample_rate, turn_id=turn_id)
-                )
-                await broadcast_audio(daemon, chunk, sample_rate=tts_sample_rate)
+                _call_echo_hook(daemon, "mark_playback_start", spoken_text)
+            total_pcm_bytes += len(chunk)
+            daemon.frame_bus.put_nowait(
+                TTSAudioFrame(pcm=chunk, sample_rate=tts_sample_rate, turn_id=turn_id)
+            )
+            await broadcast_audio(daemon, chunk, sample_rate=tts_sample_rate)
+    except BaseException:
+        stream_failed = True
+        raise
     finally:
-        daemon._playback_active = False
+        daemon._playback_streaming = False
+        if (
+            (stream_failed or abort_sig.aborted or total_pcm_bytes == 0)
+            and getattr(daemon, "_playback_turn_id", "") == turn_id
+        ):
+            _clear_playback_state(daemon, notify_echo=total_pcm_bytes > 0)
+
+    if not abort_sig.aborted and total_pcm_bytes > 0:
+        _schedule_playback_fallback(
+            daemon,
+            session_id=session_id,
+            turn_id=turn_id,
+            total_pcm_bytes=total_pcm_bytes,
+            sample_rate=tts_sample_rate,
+            stream_elapsed_s=time.perf_counter() - t_tts,
+        )
     return ttfa_ms
 
 
@@ -291,8 +271,8 @@ async def _run_turn(
     transcript: str,
     vad_ms: float,
     stt_ms: float,
+    local: str | None = None,
 ) -> None:
-    _ = session_id
     turn_id = f"turn-{secrets.token_hex(4)}"
     daemon._current_turn_id = turn_id
     abort_sig = daemon._abort_signal
@@ -304,17 +284,25 @@ async def _run_turn(
     context = {
         "turn_id": turn_id,
         "history": list(daemon._history[-10:]),
-        "memory_snippets": _query_memory(daemon, transcript),
+        "memory_snippets": [] if local is not None else _query_memory(daemon, transcript),
         "abort_signal": abort_sig,
         "stop_event": abort_sig,
     }
     t_llm = time.perf_counter()
-    raw_reply = await daemon.components.brain.respond(transcript, context)
+    if local is not None:
+        raw_reply = BrainReply(text=local)
+    else:
+        try:
+            raw_reply = await daemon.components.brain.respond(transcript, context)
+        except (EmptyStreamError, ProviderUnavailableError, TimeoutError, OSError):
+            raw_reply = BrainReply(text="I couldn't reach the assistant. Local commands still work.")
+    if daemon.desk:
+        daemon.desk.start_watch(daemon.components.mcp_host)
     llm_ttft_ms = (time.perf_counter() - t_llm) * 1000.0
     if abort_sig.aborted:
         return
 
-    reply_text = str(getattr(raw_reply, "text", raw_reply))
+    reply_text = redact_secrets(str(getattr(raw_reply, "text", raw_reply)))[0]
     reply_cards: list[dict[str, Any]] = list(getattr(raw_reply, "cards", []) or [])
     spoken_text, gated_cards = daemon.components.speech_gate.gate(reply_text)
 
@@ -324,10 +312,14 @@ async def _run_turn(
     for card in [*reply_cards, *gated_cards]:
         await publish_card(daemon, card)
 
-    daemon._history.append({"role": "user", "content": transcript})
-    daemon._history.append({"role": "assistant", "content": reply_text})
+    if local is None:
+        daemon._history.append({"role": "user", "content": transcript})
+        daemon._history.append({"role": "assistant", "content": reply_text})
+        del daemon._history[:-10]
+    if daemon.desk and spoken_text:
+        daemon.components.brain.router.tier0.remember_reply(spoken=spoken_text, full_text=reply_text)
     daemon._last_spoken = spoken_text
-    tts_ttfa_ms = await _stream_tts(daemon, spoken_text, turn_id, abort_sig)
+    tts_ttfa_ms = await _stream_tts(daemon, spoken_text, turn_id, abort_sig, session_id=session_id)
     if abort_sig.aborted:
         return
 
@@ -340,8 +332,10 @@ async def _run_turn(
         total_ms=(time.perf_counter() - t_start) * 1000.0 + vad_ms + stt_ms,
         rss_mb=read_rss_mb(),
     )
+    daemon._turn_count += 1
     daemon._last_metrics = metrics
     daemon.frame_bus.put_nowait(MetricsFrame(metrics=metrics.to_dict(), turn_id=turn_id))
     await broadcast_control(daemon, metrics.to_frame())
     await broadcast_control(daemon, {"type": "playback_done", "turn_id": turn_id})
-    await broadcast_control(daemon, {"type": "state", "state": "listening"})
+    if not getattr(daemon, "_playback_active", False):
+        await broadcast_control(daemon, {"type": "state", "state": "listening"})

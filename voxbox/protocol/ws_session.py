@@ -41,6 +41,7 @@ class TransportConfig:
     heartbeat_interval_s: float = 15.0
     sample_rate: int = 16000
     web_dir: Path | None = None
+    single_owner: bool = False
     outbox_ttl_s: float = 48.0 * 3600.0
     outbox_max_entries: int = 2048
 
@@ -58,6 +59,7 @@ class TransportHandlers:
     on_barge_in: Callable[[str, str], Awaitable[None]] | None = None
     on_approval_response: Callable[[str, str, bool, str | None], Awaitable[None]] | None = None
     on_playback_done: Callable[[str, str], Awaitable[None]] | None = None
+    on_control: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
     on_session_open: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
     on_session_close: Callable[[str], Awaitable[None]] | None = None
     metrics_provider: Callable[[], dict[str, Any]] | None = None
@@ -93,7 +95,7 @@ def build_session(gateway: WSGateway, websocket: WebSocket) -> ClientSession:
         websocket=websocket,
         authenticated=pre_auth,
     )
-    if pre_auth:
+    if pre_auth and not (gateway.config.single_owner and gateway.active_session_ids):
         gateway._sessions[session_id] = session
     return session
 
@@ -139,6 +141,9 @@ async def _handle_unauth_frame(
         await reject_unauth(session.websocket)
         return False
 
+    if gateway.config.single_owner and gateway.active_session_ids:
+        await session.websocket.close(code=4409)
+        return False
     session.authenticated = True
     gateway._sessions[session.session_id] = session
     if ftype == "hello":
@@ -255,6 +260,9 @@ async def handle_text_frame(gateway: WSGateway, session: ClientSession, raw_text
     if not session.authenticated:
         return await _handle_unauth_frame(gateway, session, ftype, data)
 
+    if ftype in {"location_mode", "loc", "result_ack"} and gateway.handlers.on_control:
+        await gateway.handlers.on_control(session.session_id, data)
+        return True
     client_msg_id = data.get("client_msg_id")
     if isinstance(client_msg_id, str) and client_msg_id:
         if gateway._ledger.check_and_record(client_msg_id):
@@ -267,6 +275,8 @@ async def handle_text_frame(gateway: WSGateway, session: ClientSession, raw_text
                 }
             )
             return True
+        if ftype == "text":
+            await _on_text(gateway, session, data)
         await session.websocket.send_json(
             {
                 "type": "outbox_ack",
@@ -275,6 +285,9 @@ async def handle_text_frame(gateway: WSGateway, session: ClientSession, raw_text
                 "duplicate": False,
             }
         )
+
+        if ftype == "text":
+            return True
 
     handler = _FRAME_DISPATCH.get(ftype)
     if handler is None:
@@ -293,6 +306,9 @@ async def _heartbeat_loop(gateway: WSGateway, session: ClientSession) -> None:
     while True:
         await asyncio.sleep(interval)
         if session.authenticated:
+            if time.monotonic() - session.last_seen > max(3 * interval, 30):
+                await session.websocket.close(code=4408)
+                return
             ok = await gateway.send_json(
                 session.session_id,
                 {"type": "ping", "ts": int(time.time() * 1000)},
@@ -322,6 +338,9 @@ async def _receive_once(gateway: WSGateway, session: ClientSession) -> bool:
 async def handle_ws_connection(gateway: WSGateway, websocket: WebSocket) -> None:
     await websocket.accept()
     session = build_session(gateway, websocket)
+    if session.authenticated and session.session_id not in gateway._sessions:
+        await websocket.close(code=4409)
+        return
     heartbeat_task = asyncio.create_task(_heartbeat_loop(gateway, session))
     try:
         while await _receive_once(gateway, session):

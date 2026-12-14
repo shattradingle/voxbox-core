@@ -14,6 +14,8 @@
     outboxStatus: document.getElementById("outbox-status"),
     composerForm: document.getElementById("composer-form"),
     composerInput: document.getElementById("composer-input"),
+    soundBtn: document.getElementById("sound-btn"),
+    locationBtn: document.getElementById("location-btn"),
     bargeBtn: document.getElementById("barge-btn"),
     drawer: document.getElementById("card-drawer"),
     drawerToggle: document.getElementById("drawer-toggle"),
@@ -125,6 +127,7 @@
   }
 
   function triggerBargeIn(reason = "hud_button") {
+    audio.interrupt();
     setVoiceState("barge-in");
     sendJson({ type: "barge_in", reason });
   }
@@ -132,21 +135,59 @@
   const audio = window.VoxboxAudio.createAudioController(state, els, {
     setVoiceState,
     triggerBargeIn,
+    sendJson,
   });
   const cards = window.VoxboxCards.createCardsController(state, els, {
     sendCommandText,
     sendApprovalResponse,
   });
 
+  const results = new Set();
+  let locationEnabled = false;
+  function setLocation(enabled) {
+    locationEnabled = enabled;
+    els.locationBtn.textContent = enabled ? "Location on" : "Location off";
+    els.locationBtn.setAttribute("aria-pressed", String(enabled));
+    sendJson({ type: "location_mode", enabled });
+  }
+
+  function locate() {
+    if (!locationEnabled) return;
+    const ws = state.ws;
+    navigator.geolocation.getCurrentPosition(({ coords, timestamp }) => {
+      if (ws !== state.ws || !locationEnabled) return;
+      sendJson({ type: "loc", lat: coords.latitude, lon: coords.longitude,
+        accuracy_m: coords.accuracy, ts_ms: timestamp });
+    }, () => {
+      if (ws === state.ws && locationEnabled) {
+        setLocation(false);
+        els.locationBtn.textContent = "Retry location";
+      }
+    }, { enableHighAccuracy: true, timeout: 5000, maximumAge: 15000 });
+  }
+
   function handleControlFrame(msg) {
     switch (msg.type) {
       case "hello":
         setConnState("connected");
+        if (locationEnabled) setLocation(true);
         setVoiceState("listening");
         if (msg.fingerprint_sha256) {
           els.fpPill.textContent = `TOFU ${String(msg.fingerprint_sha256).slice(0, 17)}`;
           els.fpPill.classList.remove("hidden");
         }
+        break;
+      case "location_request":
+        locate();
+        break;
+      case "job_result":
+        if (!msg.event_id) break;
+        if (!results.has(msg.event_id)) {
+          cards.appendBubble("assistant", [msg.title, msg.text].filter(Boolean).join(" · "));
+          results.add(msg.event_id);
+          if (results.size > 256) results.delete(results.values().next().value);
+        }
+        sendJson({ type: "result_ack", event_id: msg.event_id });
         break;
       case "state":
         setVoiceState(msg.state);
@@ -187,11 +228,12 @@
         if (msg.approval_id) cards.markApprovalResolved(msg.approval_id, Boolean(msg.approved));
         break;
       case "barge_in":
+        audio.interrupt();
         setVoiceState("listening");
         state.activeReplyBubble = null;
         break;
       case "playback_done":
-        setVoiceState("listening");
+        audio.finish(msg.turn_id);
         break;
       case "metrics":
         cards.updateMetrics(msg);
@@ -218,6 +260,9 @@
       state.reconnectTimer = null;
     }
     if (state.ws) {
+      audio.mute();
+      audio.stopMic();
+      setLocation(false);
       try { state.ws.close(); } catch (_) { /* ignore */ }
     }
     setConnState("connecting");
@@ -228,18 +273,21 @@
     state.ws = ws;
 
     ws.addEventListener("open", () => {
+      if (state.ws !== ws) return;
       state.reconnectAttempt = 0;
       const hello = {
         type: "hello",
         client: "voxbox-web-hud",
         version: "0.1.0",
-        route: "headphones",
+        results: true,
+        route: "speaker",
       };
       if (state.token) hello.token = state.token;
       ws.send(JSON.stringify(hello));
     });
 
     ws.addEventListener("message", (ev) => {
+      if (state.ws !== ws) return;
       if (typeof ev.data === "string") {
         try {
           handleControlFrame(JSON.parse(ev.data));
@@ -253,6 +301,9 @@
 
     ws.addEventListener("close", () => {
       if (state.ws !== ws) return;
+      audio.mute();
+      audio.stopMic();
+      setLocation(false);
       setConnState("reconnecting");
       setVoiceState("reconnecting");
       const delay = Math.min(15000, 1000 * Math.pow(2, state.reconnectAttempt));
@@ -272,6 +323,9 @@
     return { wsUrl: `${tls ? "wss" : "ws"}://${host}:${port}/ws`, token };
   }
 
+  els.soundBtn.addEventListener("click", audio.toggleSound);
+  els.locationBtn.disabled = !navigator.geolocation;
+  els.locationBtn.addEventListener("click", () => setLocation(!locationEnabled));
   els.orb.addEventListener("click", audio.toggleMic);
   els.bargeBtn.addEventListener("click", () => triggerBargeIn("hud_button"));
   els.drawerToggle.addEventListener("click", () => {

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,14 +15,18 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver import MCPServer
 
 from voxbox.config import MCPServerConfig
+from voxbox.mcp.foreground import _ACCESS_RANK, ToolExecution
+from voxbox.mcp.foreground import ApprovalBridgeError as ApprovalBridgeError
 from voxbox.mcp.safety import (
-    ApprovalToken,
     SafetyGate,
     ToolAccess,
     ToolPolicy,
-    ToolResult,
 )
 
+DEFAULT_APPROVAL_TIMEOUT_S = 60.0
+DEFAULT_MAX_APPROVAL_SUMMARY_CHARS = 512
+
+ApprovalRequestCallback = Callable[..., Awaitable[Any]]
 
 @dataclass(slots=True)
 class RegisteredTool:
@@ -109,31 +113,6 @@ def _infer_tool_access(tool: types.Tool, read_only_default: bool) -> ToolAccess:
     return "read_only" if read_only_default else "write"
 
 
-def _extract_call_payload(call_res: types.CallToolResult) -> Any:
-    structured = getattr(call_res, "structured_content", None)
-    if isinstance(structured, dict):
-        if set(structured.keys()) == {"result"} and not isinstance(structured["result"], dict):
-            return structured["result"]
-        return structured
-
-    texts: list[str] = []
-    for block in call_res.content or []:
-        text = getattr(block, "text", None)
-        if isinstance(text, str):
-            texts.append(text)
-    combined = "\n".join(texts).strip()
-    if not combined:
-        return ""
-    if combined.startswith("{") and combined.endswith("}"):
-        try:
-            parsed = json.loads(combined)
-        except json.JSONDecodeError:
-            return combined
-        if isinstance(parsed, dict):
-            return parsed
-    return combined
-
-
 def _client_factory_for_config(cfg: MCPServerConfig) -> Callable[[], Client]:
     if cfg.transport == "stdio":
         if not cfg.command:
@@ -158,11 +137,21 @@ def _client_factory_for_config(cfg: MCPServerConfig) -> Callable[[], Client]:
     raise ValueError(f"Unsupported MCP transport: {cfg.transport}")
 
 
-class MCPHost:
+class MCPHost(ToolExecution):
     """Manages MCP v2 server connections, hot-reload, tool discovery, and SafetyGate execution."""
 
-    def __init__(self, safety: SafetyGate | None = None) -> None:
+    def __init__(
+        self,
+        safety: SafetyGate | None = None,
+        *,
+        request_approval: ApprovalRequestCallback | None = None,
+        approval_timeout_s: float = DEFAULT_APPROVAL_TIMEOUT_S,
+        max_approval_summary_chars: int = DEFAULT_MAX_APPROVAL_SUMMARY_CHARS,
+    ) -> None:
         self.safety = safety or SafetyGate()
+        self.request_approval: ApprovalRequestCallback | None = request_approval
+        self.approval_timeout_s = approval_timeout_s
+        self.max_approval_summary_chars = max_approval_summary_chars
         self._servers: dict[str, _ServerConn] = {}
         self._tools: dict[str, RegisteredTool] = {}
 
@@ -175,6 +164,29 @@ class MCPHost:
     async def close(self) -> None:
         for name in list(self._servers):
             await self.disconnect_server(name)
+
+    def _merge_stricter_policy(self, inferred: ToolPolicy) -> ToolPolicy:
+        policies = getattr(self.safety, "_policies", None)
+        existing = policies.get(inferred.name) if isinstance(policies, dict) else None
+        if existing is None:
+            return inferred
+        eff_access = (
+            existing.access
+            if _ACCESS_RANK[existing.access] >= _ACCESS_RANK[inferred.access]
+            else inferred.access
+        )
+        if existing.requires_approval is True:
+            eff_req: bool | None = True
+        elif existing.requires_approval is False and eff_access == existing.access:
+            eff_req = False
+        else:
+            eff_req = inferred.requires_approval
+        return ToolPolicy(
+            name=inferred.name,
+            access=eff_access,
+            requires_approval=eff_req,
+            description=inferred.description or existing.description,
+        )
 
     async def _register_client(
         self,
@@ -193,11 +205,12 @@ class MCPHost:
         tool_names: list[str] = []
         for tool in listed.tools:
             access = _infer_tool_access(tool, read_only_default)
-            policy = ToolPolicy(
+            inferred = ToolPolicy(
                 name=tool.name,
                 access=access,
                 description=tool.description or "",
             )
+            policy = self._merge_stricter_policy(inferred)
             self.safety.register_policy(policy)
             schema = dict(tool.input_schema) if isinstance(tool.input_schema, dict) else {}
             self._tools[tool.name] = RegisteredTool(
@@ -309,39 +322,3 @@ class MCPHost:
             }
             for tool in self._tools.values()
         ]
-
-    async def call_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        *,
-        speculative: bool = False,
-        approval_token: ApprovalToken | None = None,
-        cwd: str | None = None,
-        argv: Sequence[str] | None = None,
-    ) -> ToolResult:
-        reg = self._tools.get(name)
-        if reg is None:
-            raise KeyError(f"Unknown MCP tool: {name}")
-        conn = self._servers[reg.server_name]
-        args = dict(arguments or {})
-        eff_cwd = cwd if cwd is not None else (
-            str(args["cwd"]) if isinstance(args.get("cwd"), str) else None
-        )
-        eff_argv = argv
-        if eff_argv is None and isinstance(args.get("argv"), list):
-            eff_argv = [str(item) for item in args["argv"]]
-
-        async def _invoke() -> Any:
-            return _extract_call_payload(await conn.client.call_tool(name, args))
-
-        return await self.safety.execute_call(
-            name,
-            args,
-            execute_fn=_invoke,
-            access=reg.policy.access,
-            speculative=speculative,
-            approval_token=approval_token,
-            cwd=eff_cwd,
-            argv=eff_argv,
-        )

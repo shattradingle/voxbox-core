@@ -20,19 +20,35 @@ import kotlin.math.sqrt
  * Full-duplex 16 kHz mono int16 audio engine:
  * - VOICE_COMMUNICATION AudioRecord with platform AcousticEchoCanceler (AEC / AEC3)
  * - Headset communication routing (BLE / SCO / wired / USB)
- * - Non-blocking AudioTrack playback queue with instant flush on barge-in
- * - Playback drain detector emitting playback_done
+ * - Private headphones-only AudioTrack playback with transient music-ducking AudioFocus
+ * - Instant AudioTrack flush on barge-in, route loss, focus loss, or disconnect
+ * - Real playback drain detector emitting playback_done with turn_id
  */
-class AudioEngine(context: Context) {
+open class AudioEngine(
+    context: Context,
+    private val routeChecker: () -> String = { AudioRoute.current(context.applicationContext ?: context) },
+    focusBackend: AudioFocusController.FocusBackend? = null,
+) {
 
     interface MicListener {
         fun onFrame(pcm: ByteArray, length: Int)
         fun onLevel(rms: Double, zcr: Double)
     }
 
+    private data class PlaybackChunk(
+        val pcm: ByteArray,
+        val turnId: String?,
+    )
+
     private val appCtx: Context = context.applicationContext ?: context
     private val audioManager: AudioManager? =
         appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    private val focusController = AudioFocusController(
+        backend = focusBackend ?: AudioFocusController.AndroidFocusBackend(audioManager),
+        onFocusLost = { flushPlayback() },
+    )
+    private val drainTracker = PlaybackDrainTracker()
 
     @Volatile private var rec: AudioRecord? = null
     @Volatile private var aec: AcousticEchoCanceler? = null
@@ -45,18 +61,18 @@ class AudioEngine(context: Context) {
     @Volatile private var communication: Boolean = false
     @Volatile private var commDeviceId: Int = -1
     @Volatile private var scoRequestedAt: Long = 0L
-    @Volatile private var lastWriteMs: Long = 0L
-    @Volatile private var framesWritten: Long = 0L
-    @Volatile private var headBase: Long = 0L
     @Volatile private var drainFired: Boolean = true
-    @Volatile private var playbackDoneListener: (() -> Unit)? = null
+    @Volatile private var writeInFlight: Boolean = false
+    @Volatile private var activeTurnId: String? = null
+    @Volatile private var playbackDoneListener: ((turnId: String?) -> Unit)? = null
 
     private var micThread: Thread? = null
     private var playThread: Thread? = null
     private var drainThread: Thread? = null
 
+    private val trackLock = Object()
     private val playLock = Object()
-    private val playQueue = ArrayDeque<ByteArray>()
+    private val playQueue = ArrayDeque<PlaybackChunk>()
 
     val isAecEnabled: Boolean
         get() = runCatching { aec?.enabled == true }.getOrDefault(false)
@@ -64,12 +80,15 @@ class AudioEngine(context: Context) {
     val isCommunicationMode: Boolean
         get() = communication
 
-    fun setPlaybackDoneListener(listener: (() -> Unit)?) {
+    val hasAudioFocus: Boolean
+        get() = focusController.hasFocus
+
+    open fun setPlaybackDoneListener(listener: ((turnId: String?) -> Unit)?) {
         playbackDoneListener = listener
     }
 
     @SuppressLint("MissingPermission")
-    fun startMic(listener: MicListener) {
+    open fun startMic(listener: MicListener) {
         val headset = AudioRoute.findHeadset(appCtx)
         enterCommunication(headset)
 
@@ -199,7 +218,10 @@ class AudioEngine(context: Context) {
         return runCatching { am.isBluetoothScoOn }.getOrDefault(req > 0L)
     }
 
-    fun refreshCommunication() {
+    open fun refreshCommunication() {
+        if (routeChecker() != AudioRoute.HEADPHONES) {
+            flushPlayback()
+        }
         val am = audioManager ?: return
         val hs = AudioRoute.findHeadset(appCtx)
         val id = hs?.id ?: -1
@@ -235,85 +257,121 @@ class AudioEngine(context: Context) {
         scoRequestedAt = 0L
     }
 
-    fun startPlayback(sampleRate: Int = SAMPLE_RATE) {
-        val current = track
-        if (current != null && trackSampleRate == sampleRate) {
-            var wasIdle = framesWritten <= 0L || drainFired
-            runCatching {
-                if (current.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    current.play()
-                    wasIdle = true
-                }
-            }
-            if (wasIdle) {
-                framesWritten = 0L
-                headBase = runCatching {
-                    current.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                }.getOrDefault(0L)
-            }
-            lastWriteMs = System.currentTimeMillis()
-            drainFired = false
-            return
+    fun startPlayback(sampleRate: Int = SAMPLE_RATE): Boolean {
+        if (routeChecker() != AudioRoute.HEADPHONES) {
+            flushPlayback()
+            return false
         }
-        releasePlayer()
-        val minBuf = AudioTrack.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        val attrs = AudioAttributes.Builder()
-            .setUsage(
-                if (communication) AudioAttributes.USAGE_VOICE_COMMUNICATION
-                else AudioAttributes.USAGE_MEDIA
+        synchronized(trackLock) {
+            val current = track
+            if (current == null || trackSampleRate != sampleRate) {
+                if (current != null) releasePlayerLocked()
+            } else {
+                var wasIdle = drainTracker.totalFramesWritten() <= 0L || drainFired
+                runCatching {
+                    AudioRoute.findPlaybackHeadphone(appCtx)?.let { current.setPreferredDevice(it) }
+                    if (current.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        current.play()
+                        wasIdle = true
+                    }
+                }
+                if (wasIdle) {
+                    val base = runCatching {
+                        current.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    }.getOrDefault(0L)
+                    drainTracker.reset(headBase = base)
+                }
+                drainFired = false
+                return true
+            }
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
             )
-            .setContentType(
-                if (communication) AudioAttributes.CONTENT_TYPE_SPEECH
-                else AudioAttributes.CONTENT_TYPE_MUSIC
-            )
-            .build()
-        val fmt = AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(sampleRate)
-            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-            .build()
-        runCatching {
-            val built = AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(fmt)
-                .setBufferSizeInBytes(max(minBuf, sampleRate))
-                .setTransferMode(AudioTrack.MODE_STREAM)
+            val attrs = AudioAttributes.Builder()
+                .setUsage(
+                    if (communication) AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    else AudioAttributes.USAGE_ASSISTANT
+                )
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
-            track = built
-            trackSampleRate = sampleRate
-            framesWritten = 0L
-            headBase = 0L
-            lastWriteMs = System.currentTimeMillis()
-            drainFired = false
-            built.play()
-        }.onFailure {
-            track = null
-            trackSampleRate = 0
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+            return runCatching {
+                val built = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(max(minBuf, sampleRate))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                AudioRoute.findPlaybackHeadphone(appCtx)?.let { built.setPreferredDevice(it) }
+                track = built
+                trackSampleRate = sampleRate
+                drainTracker.reset(headBase = 0L)
+                drainFired = false
+                built.play()
+                true
+            }.getOrElse {
+                track = null
+                trackSampleRate = 0
+                false
+            }
         }
     }
 
-    fun writePlayback(pcm: ByteArray, length: Int = pcm.size, sampleRate: Int = SAMPLE_RATE) {
-        if (length <= 0) return
-        if (track == null || trackSampleRate != sampleRate) {
-            startPlayback(sampleRate)
+    /**
+     * Enqueues TTS PCM for private headphone playback with transient audio focus ducking.
+     * Returns false when suppressed (speaker route or audio focus denied).
+     */
+    open fun writePlayback(
+        pcm: ByteArray,
+        length: Int = pcm.size,
+        sampleRate: Int = SAMPLE_RATE,
+        turnId: String? = null,
+    ): Boolean {
+        if (length <= 0) return false
+        if (routeChecker() != AudioRoute.HEADPHONES) {
+            flushPlayback()
+            return false
+        }
+        if (track == null || trackSampleRate != sampleRate || drainFired) {
+            if (!startPlayback(sampleRate)) {
+                flushPlayback()
+                return false
+            }
+        }
+        if (!focusController.ensureFocusForPlayback(communication)) {
+            flushPlayback()
+            return false
         }
         val n = length.coerceAtMost(pcm.size)
         val copy = pcm.copyOf(n)
-        synchronized(playLock) {
-            lastWriteMs = System.currentTimeMillis()
-            framesWritten += n / 2
-            drainFired = false
-            playQueue.addLast(copy)
-            playLock.notifyAll()
+        val ok = synchronized(playLock) {
+            if (routeChecker() != AudioRoute.HEADPHONES) {
+                false
+            } else {
+                if (!turnId.isNullOrBlank()) {
+                    activeTurnId = turnId
+                }
+                drainFired = false
+                drainTracker.onChunkQueued(frames = (n / 2).toLong(), sampleRate = sampleRate)
+                playQueue.addLast(PlaybackChunk(copy, turnId))
+                playLock.notifyAll()
+                true
+            }
         }
+        if (!ok) {
+            flushPlayback()
+        }
+        return ok
     }
 
-    /** Instant AudioTrack barge-in flush: clears queue, pauses, flushes hardware buffer, stops. */
-    fun flushPlayback() {
+    /** Instant AudioTrack barge-in flush: clears queue, pauses, flushes hardware buffer, restores focus. */
+    open fun flushPlayback() {
         drainFired = true
         synchronized(playLock) {
             playQueue.clear()
@@ -326,22 +384,23 @@ class AudioEngine(context: Context) {
                 t.stop()
             }
         }
-        framesWritten = 0L
-        headBase = 0L
-        lastWriteMs = 0L
+        drainTracker.reset(0L)
+        activeTurnId = null
+        focusController.abandonFocus()
     }
 
-    fun isActivelyPlaying(): Boolean {
+    open fun isActivelyPlaying(): Boolean {
         val t = track ?: return false
         if (drainFired) return false
         synchronized(playLock) {
             if (playQueue.isNotEmpty()) return true
         }
+        if (writeInFlight) return true
         val playing = runCatching { t.playState == AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(false)
-        if (!playing || framesWritten <= 0L) return false
-        if (System.currentTimeMillis() - lastWriteMs < 250L) return true
+        if (!playing || drainTracker.totalFramesWritten() <= 0L) return false
+        if (drainTracker.msSinceLastWrite() < 250L) return true
         val head = runCatching { t.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
-        return (head - headBase) < framesWritten
+        return (head - drainTracker.currentHeadBase()) < drainTracker.totalFramesWritten()
     }
 
     fun queuedChunksCount(): Int = synchronized(playLock) { playQueue.size }
@@ -351,19 +410,29 @@ class AudioEngine(context: Context) {
         playRunning = true
         playThread = Thread({
             while (playRunning) {
-                val chunk: ByteArray? = synchronized(playLock) {
+                val chunk: PlaybackChunk? = synchronized(playLock) {
                     while (playRunning && playQueue.isEmpty()) {
                         runCatching { playLock.wait(200) }
                     }
                     if (playRunning) playQueue.pollFirst() else null
                 }
                 if (chunk == null) continue
+                if (drainFired || routeChecker() != AudioRoute.HEADPHONES) {
+                    flushPlayback()
+                    continue
+                }
                 val t = track ?: continue
-                if (drainFired) continue
-                runCatching {
-                    if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
-                    lastWriteMs = System.currentTimeMillis()
-                    t.write(chunk, 0, chunk.size)
+                writeInFlight = true
+                try {
+                    if (!drainFired && routeChecker() == AudioRoute.HEADPHONES) {
+                        runCatching {
+                            if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
+                            t.write(chunk.pcm, 0, chunk.pcm.size)
+                            drainTracker.onWriteFinished()
+                        }
+                    }
+                } finally {
+                    writeInFlight = false
                 }
             }
         }, "voxbox-playback").apply { start() }
@@ -373,7 +442,6 @@ class AudioEngine(context: Context) {
         if (drainRunning) return
         drainRunning = true
         drainThread = Thread({
-            var lastHead = -1L
             while (drainRunning) {
                 try {
                     Thread.sleep(20)
@@ -382,40 +450,43 @@ class AudioEngine(context: Context) {
                 }
                 val t = track
                 val queueEmpty = synchronized(playLock) { playQueue.isEmpty() }
-                if (t == null || framesWritten <= 0L || drainFired || !queueEmpty) {
-                    lastHead = -1L
+                if (t == null || drainFired || drainTracker.totalFramesWritten() <= 0L) {
                     continue
                 }
                 val playing = runCatching {
                     t.playState == AudioTrack.PLAYSTATE_PLAYING
                 }.getOrDefault(false)
-                if (!playing) {
-                    lastHead = -1L
-                    continue
-                }
-                val since = System.currentTimeMillis() - lastWriteMs
-                if (since < 140L) {
-                    lastHead = -1L
-                    continue
-                }
                 val head = runCatching {
                     t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
                 }.getOrDefault(-1L)
-                if (head < 0L) continue
-                val played = head - headBase
-                val drained = played >= framesWritten ||
-                    (since >= 320L && head == lastHead && played > 0L)
-                lastHead = head
+
+                val drained = drainTracker.checkDrained(
+                    head = head,
+                    queueEmpty = queueEmpty,
+                    writeInFlight = writeInFlight,
+                    isPlaying = playing,
+                )
                 if (!drained) continue
 
+                val completedTurnId = activeTurnId
                 flushPlayback()
-                runCatching { playbackDoneListener?.invoke() }
+                runCatching { playbackDoneListener?.invoke(completedTurnId) }
             }
         }, "voxbox-drain").apply { start() }
     }
 
     fun releasePlayer() {
+        synchronized(trackLock) {
+            releasePlayerLocked()
+        }
+    }
+
+    private fun releasePlayerLocked() {
         flushPlayback()
+        val deadline = System.currentTimeMillis() + 200L
+        while (writeInFlight && System.currentTimeMillis() < deadline) {
+            runCatching { Thread.sleep(5) }
+        }
         val t = track
         track = null
         trackSampleRate = 0
@@ -425,7 +496,7 @@ class AudioEngine(context: Context) {
         }
     }
 
-    fun release() {
+    open fun release() {
         running = false
         playRunning = false
         drainRunning = false
@@ -443,6 +514,7 @@ class AudioEngine(context: Context) {
         }
         stopMic()
         releasePlayer()
+        focusController.abandonFocus()
     }
 
     companion object {

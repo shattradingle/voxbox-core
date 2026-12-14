@@ -5,12 +5,14 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -55,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.voxbox.client.service.PendingApproval
 import dev.voxbox.client.service.RichCard
+import dev.voxbox.client.service.SilentResult
 import dev.voxbox.client.service.VoiceService
 import dev.voxbox.client.service.VoiceUiState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,6 +70,14 @@ class MainActivity : ComponentActivity() {
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { /* Permissions handled gracefully inside VoiceService. */ }
+
+    private val locationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        boundService?.setLocationOptIn(granted)
+    }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -103,6 +114,20 @@ class MainActivity : ComponentActivity() {
                 onApprove = { id -> svc?.respondApproval(id, true) },
                 onDeny = { id -> svc?.respondApproval(id, false) },
                 onSavePairing = { raw -> svc?.savePairing(raw)?.isSuccess == true },
+                onToggleLocationOptIn = { enabled ->
+                    if (!enabled) {
+                        svc?.setLocationOptIn(false)
+                    } else if (hasLocationPermission()) {
+                        svc?.setLocationOptIn(true)
+                    } else {
+                        locationPermLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION,
+                            )
+                        )
+                    }
+                },
             )
         }
     }
@@ -117,6 +142,12 @@ class MainActivity : ComponentActivity() {
         boundService = null
         super.onStop()
     }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
 
     private fun requestRuntimePermissions() {
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
@@ -135,6 +166,7 @@ fun VoxboxAppScreen(
     onApprove: (String) -> Unit,
     onDeny: (String) -> Unit,
     onSavePairing: (String) -> Boolean,
+    onToggleLocationOptIn: (Boolean) -> Unit = {},
 ) {
     val bg = Color(0xFF0B0E14)
     val surface = Color(0xFF121722)
@@ -177,8 +209,45 @@ fun VoxboxAppScreen(
                             color = Color(0xFF8B9BB4),
                         )
                     }
-                    OutlinedButton(onClick = { showPairDialog = true }) {
-                        Text(if (state.pairingConfigured) "Paired" else "Pair QR")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { onToggleLocationOptIn(!state.locationOptIn) }) {
+                            Text(if (state.locationOptIn) "Loc: ON" else "Loc: OFF")
+                        }
+                        OutlinedButton(onClick = { showPairDialog = true }) {
+                            Text(if (state.pairingConfigured) "Paired" else "Pair QR")
+                        }
+                    }
+                }
+
+                if (state.playbackSuppressed || state.locationStatus.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (state.playbackSuppressed) {
+                            Text(
+                                text = "SILENT: ${state.suppressedReason.ifBlank { "headphones required" }}",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = warn,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(surface)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                        if (state.locationStatus.isNotBlank()) {
+                            Text(
+                                text = "LOC: ${state.locationStatus}",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (state.locationOptIn) ok else Color(0xFF8B9BB4),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(surface)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
                     }
                 }
 
@@ -250,13 +319,16 @@ fun VoxboxAppScreen(
                     }
                 }
 
-                // Approvals + Rich Cards feed
+                // Approvals + Silent Results + Rich Cards feed
                 LazyColumn(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(state.approvals, key = { it.approvalId }) { apr ->
                         ApprovalCardItem(apr, surface, warn, ok, danger, onApprove, onDeny)
+                    }
+                    items(state.silentResults, key = { it.id }) { item ->
+                        SilentResultItem(item, surface, accent, warn, ok, danger)
                     }
                     items(state.cards, key = { it.id }) { card ->
                         RichCardItem(card, surface, accent)
@@ -392,6 +464,48 @@ private fun ApprovalCardItem(
                 fontFamily = FontFamily.Monospace,
                 color = borderColor,
             )
+        }
+    }
+}
+
+@Composable
+private fun SilentResultItem(
+    item: SilentResult,
+    surface: Color,
+    accent: Color,
+    warn: Color,
+    ok: Color,
+    danger: Color,
+) {
+    val statusColor = when (item.status.lowercase()) {
+        "suppressed" -> warn
+        "failed", "error" -> danger
+        "running", "pending" -> accent
+        else -> ok
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(surface)
+            .border(1.dp, statusColor.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(item.title, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text(
+                item.status.uppercase(),
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                color = statusColor,
+            )
+        }
+        if (item.text.isNotEmpty()) {
+            Text(item.text, fontSize = 13.sp, color = Color(0xFFE6ECF7))
         }
     }
 }
