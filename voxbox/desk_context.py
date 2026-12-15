@@ -88,7 +88,8 @@ class DeskContext:
         ]
 
     def remember_context(self, transcript, reply, *, local=False):
-        if local or not transcript or not reply:
+        _ = local
+        if not transcript or not reply:
             return
         try:
             self.threads.append_message("current", "user", transcript)

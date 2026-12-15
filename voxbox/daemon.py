@@ -13,7 +13,8 @@ from fastapi import FastAPI
 from httpx import HTTPError
 
 from voxbox import daemon_turn
-from voxbox.brain.vocabulary_live import close_vocabulary, open_vocabulary
+from voxbox.brain.vocabulary_live import open_vocabulary
+from voxbox.daemon_shutdown import shutdown_daemon
 from voxbox.desk import VoiceDesk
 from voxbox.config import VoxboxSettings, load_settings
 from voxbox.daemon_factory import (
@@ -69,9 +70,6 @@ def _create_gateway(self: VoxboxDaemon, cert_path: Path | None, key_path: Path |
         self._outbox = asyncio.Queue(maxsize=256)
         if self.desk:
             self.desk.disconnect()
-            self.components.brain.router.tier0.remember_reply(spoken="")
-        self._history.clear()
-        self._last_spoken = ""
         await daemon_turn.cleanup_session(self, session_id)
 
     async def _on_ws_text(session_id: str, text: str, meta: dict[str, Any]) -> None:
@@ -99,6 +97,7 @@ def _create_gateway(self: VoxboxDaemon, cert_path: Path | None, key_path: Path |
             heartbeat_interval_s=self.config.heartbeat_interval_s,
             sample_rate=self.config.sample_rate,
             web_dir=self.config.web_dir,
+            outbox_db_path=self.config.outbox_db_path,
         ),
         handlers=TransportHandlers(
             on_session_close=_on_session_close,
@@ -228,6 +227,7 @@ class VoxboxDaemon:
             self.desk = VoiceDesk(
                 self.data_dir, self.gateway, self.components.brain.router, self.vocabulary
             )
+            self.desk.start_watch(self.components.mcp_host)
             self.gateway.handlers.on_session_open = self.desk.opened
             self.gateway.handlers.on_control = self.desk.control
         if self.components.mcp_host is not None:
@@ -247,28 +247,7 @@ class VoxboxDaemon:
             await self.components.livekit.start()
 
     async def stop(self) -> None:
-        if self._outbox_task:
-            self._outbox_task.cancel()
-            await asyncio.gather(self._outbox_task, return_exceptions=True)
-        await self.trigger_barge_in("daemon", reason="shutdown")
-        if self.desk:
-            await self.desk.close()
-            self.desk = None
-        self.vocabulary = close_vocabulary(self.vocabulary)
-        if self.components.livekit is not None and self.components.livekit.running:
-            await self.components.livekit.stop()
-        for aid, fut in list(self._pending_approvals.items()):
-            if not fut.done():
-                fut.set_result(ApprovalDecision(approval_id=aid, approved=False, timed_out=True))
-        self._pending_approvals.clear()
-        if self.components.mcp_host is not None:
-            await self.components.mcp_host.close()
-        for name in ("stt", "tts"):
-            close = getattr(getattr(self.components, name, None), "close", None)
-            if callable(close):
-                close()
-        if self.components.memory is not None and hasattr(self.components.memory, "close"):
-            self.components.memory.close()
+        await shutdown_daemon(self)
 
     async def wait_idle(self, timeout: float = 5.0) -> None:
         task = self._active_turn_task

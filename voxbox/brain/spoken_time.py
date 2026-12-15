@@ -42,7 +42,7 @@ _TRAILING_HALF_RE = re.compile(r"^\s*(?:and\s+)?(?:a\s+)?half\b", re.IGNORECASE)
 _CLOCK_COLON_RE = re.compile(r"^(?P<h>\d{1,2}):(?P<m>\d{2})$")
 _CLOCK_COMPACT_RE = re.compile(r"^(?P<digits>\d{3,4})$")
 _AMPMS_RE = re.compile(
-    r"(?:\s+(?P<ap>a\.?m\.?|p\.?m\.?)|(?P<dp>in\s+the\s+(?:morning|afternoon|evening)|at\s+night))\s*$",
+    r"(?:\s*(?P<ap>a\.?m\.?|p\.?m\.?)|\s+(?P<dp>in\s+the\s+(?:morning|afternoon|evening)|at\s+night))\s*$",
     re.IGNORECASE,
 )
 _REL_HALF_QUARTER_RE = re.compile(
@@ -256,6 +256,34 @@ def _resolve_day_expr(day_str: str, now: dt.datetime) -> dt.date | None:
     return None
 
 
+def parse_time_shift(text: str) -> int | None:
+    """Parse 'five minutes earlier', '-5 min', '+1 hour' or 'half an hour later' as seconds."""
+    s = re.sub(r"^(?:correction[,:\s]+|actually\b[,:\s]*|no\b[,:\s]*|wait\b[,:\s]*)", "", text.strip(), flags=re.I)
+    s = s.strip().lower()
+    sign = 0
+    if m := re.fullmatch(r"(?P<sign>[+-])\s*(?P<rest>.+)", s):
+        sign = -1 if m.group("sign") == "-" else 1
+        s = m.group("rest").strip()
+    if m := re.fullmatch(r"(?P<amount>.+?)\s*(?P<dir>earlier|later)", s):
+        if sign:
+            return None
+        sign = -1 if m.group("dir") == "earlier" else 1
+        s = m.group("amount").strip()
+    if not sign:
+        return None
+    half = re.fullmatch(r"half\s+(?:an?\s+)?(?P<unit>hour|hr|minute|min)s?", s)
+    if half:
+        unit = half.group("unit").lower()
+        return sign * (1800 if unit.startswith("h") else 30)
+    secs = parse_duration_seconds(s)
+    return sign * secs if secs else None
+
+
+def resolve_day_date(day_expr: str, now: dt.datetime) -> dt.date | None:
+    """Public wrapper for resolving a day-only expression to a local date."""
+    return _resolve_day_expr(day_expr, now)
+
+
 def resolve_when(expr: str, now: dt.datetime) -> dt.datetime | None:
     """Resolve relative or clock+day time expressions for reminders."""
     s = expr.strip()
@@ -263,7 +291,7 @@ def resolve_when(expr: str, now: dt.datetime) -> dt.datetime | None:
         secs = parse_duration_seconds(m.group("d") or m.group("d2"))
         return (now + dt.timedelta(seconds=secs)) if secs else None
     if m := re.fullmatch(
-        r"(?P<day>today|tomorrow|tonight|on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))"
+        r"(?P<day>today|tomorrow|tonight|(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))"
         r"(?:\s+(?:at\s+(?P<clk>.+)|(?P<dp>morning|afternoon|evening|night)))?",
         s,
         re.IGNORECASE,

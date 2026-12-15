@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from voxbox.protocol.idempotency import PersistentIdempotencyLedger
 from voxbox.protocol.ws_session import (
     ClientSession,
     TransportConfig,
@@ -61,10 +62,17 @@ class WSGateway:
         self.handlers = handlers or TransportHandlers()
         self._sessions: dict[str, ClientSession] = {}
         self._started_at: float = time.monotonic()
-        self._ledger = IdempotencyLedger(
-            max_entries=self.config.outbox_max_entries,
-            ttl_s=self.config.outbox_ttl_s,
-        )
+        if self.config.outbox_db_path is not None:
+            self._ledger = PersistentIdempotencyLedger(
+                self.config.outbox_db_path,
+                max_entries=self.config.outbox_max_entries,
+                ttl_s=self.config.outbox_ttl_s,
+            )
+        else:
+            self._ledger = IdempotencyLedger(
+                max_entries=self.config.outbox_max_entries,
+                ttl_s=self.config.outbox_ttl_s,
+            )
         self._fingerprint_sha256: str = ""
         if self.config.tls_cert_path and self.config.tls_cert_path.is_file():
             self._fingerprint_sha256 = compute_cert_fingerprint(
@@ -74,6 +82,11 @@ class WSGateway:
     @property
     def fingerprint_sha256(self) -> str:
         return self._fingerprint_sha256
+
+    def close(self) -> None:
+        close = getattr(self._ledger, "close", None)
+        if callable(close):
+            close()
 
     @property
     def active_session_ids(self) -> list[str]:

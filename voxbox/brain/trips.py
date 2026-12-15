@@ -7,9 +7,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from voxbox.brain.trips_commands import TripsCommands
 from voxbox.brain.trips_origin import TripsOrigin
+from voxbox.brain.trips_state import TripsStateMixin
 
 
-class Trips(TripsOrigin, TripsCommands):
+class Trips(TripsStateMixin, TripsOrigin, TripsCommands):
     ALERT_SLACK_MIN = 2.0
 
     def __init__(self):
@@ -25,7 +26,9 @@ class Trips(TripsOrigin, TripsCommands):
         self.deadline_until = 0
         self.label = ""
         self.candidates = []
+        self.alternatives = []
         self.watch = ""
+        self.watch_label = ""
         self.expiry = time.monotonic() + 7200
         self.last_stamp = None
         self.near = False
@@ -46,8 +49,11 @@ class Trips(TripsOrigin, TripsCommands):
         if (result.ok and state.get("feasible") and not state.get("estimated")
                 and state.get("slack_min") is not None):
             self.leave_at = time.monotonic() + 60 * state["slack_min"]
-        self.candidates = state.get("candidates") or []
-        if self.candidates:
+        new_candidates = state.get("candidates") or []
+        if new_candidates:
+            self.candidates = list(new_candidates[:5])
+            self.alternatives = list(new_candidates[:5])
+        if new_candidates:
             self.destination = ""
             return
         if not result.ok:
@@ -61,7 +67,11 @@ class Trips(TripsOrigin, TripsCommands):
         self.destination = (
             f"{lat},{lon}" if lat is not None and lon is not None else destination
         )
+        known_branch = self._matches_alternatives(lat, lon)
         self._remember_place(destination, state, lat, lon)
+        self.candidates = []
+        if not known_branch:
+            self.alternatives = []
         self._record_leave_by(destination, state)
 
     def _remember_place(self, destination, state, lat, lon):
@@ -71,14 +81,23 @@ class Trips(TripsOrigin, TripsCommands):
             plat, plon = float(lat), float(lon)
         else:
             plat, plon = None, None
+        previous = self.place if isinstance(self.place, dict) else {}
+        same_place = (
+            plat is not None
+            and plon is not None
+            and previous.get("lat") is not None
+            and previous.get("lon") is not None
+            and abs(float(previous["lat"]) - float(plat)) < 0.0005
+            and abs(float(previous["lon"]) - float(plon)) < 0.0005
+        )
         self.place = {
             "name": state.get("destination") or self.label or destination,
             "label": self.label or state.get("destination") or destination,
             "lat": plat,
             "lon": plon,
-            "id": state.get("place_id") or state.get("id"),
-            "branch": state.get("branch"),
-            "opening_hours": state.get("opening_hours"),
+            "id": state.get("place_id") or state.get("id") or (previous.get("id") if same_place else None),
+            "branch": state.get("branch") or state.get("address") or (previous.get("branch") if same_place else None),
+            "opening_hours": state.get("opening_hours") or (previous.get("opening_hours") if same_place else None),
         }
 
     def _record_leave_by(self, destination, state):
@@ -179,16 +198,22 @@ class Trips(TripsOrigin, TripsCommands):
         return new_disruptions
 
     def _journey_alert(self, active, state, new_disruptions):
+        warnings = []
         if (state.get("hours_known") and state.get("open_at_arrival") is False
                 and not active.get("hours_warned")):
             active["hours_warned"] = True
             closes = state.get("closes_at") or active.get("closes_at")
             if closes:
-                return f"heads up — {active['destination']} closes at {closes} before you arrive."
-            return f"heads up — {active['destination']} will be closed when you arrive."
+                warnings.append(f"{active['destination']} closes at {closes} before you arrive")
+            else:
+                warnings.append(f"{active['destination']} will be closed when you arrive")
         if new_disruptions:
-            return f"heads up — {new_disruptions[0]} affects your journey to {active['destination']}."
-        return None
+            warnings.append(
+                f"{new_disruptions[0]} affects your journey to {active['destination']}"
+            )
+        if not warnings:
+            return None
+        return "heads up — " + " and ".join(warnings) + "."
 
     def _fix_reliable(self):
         if not self.fix:

@@ -8,7 +8,7 @@ import uuid
 from voxbox.brain.spoken_time import (
     format_clock,
 )
-from voxbox.brain.voice_notes import _UNDO_RE
+from voxbox.brain.voice_corrections import _UNDO_RE
 
 # Dictation commands (anchored to prevent accidental capture inside prose)
 _DICT_START_RE = re.compile(

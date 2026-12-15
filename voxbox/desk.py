@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import time
 from pathlib import Path
 
+from voxbox.brain import language
 from voxbox.brain.brief_store import BriefStore
 from voxbox.brain.heads_up import DeviceState, QuietHours
 from voxbox.brain.inbox import InboxEngine
@@ -27,6 +29,7 @@ from voxbox.diagnostics import DiagnosticsStore
 class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelivery, DeskWatch):
     def __init__(self, path: Path, gateway, router, vocabulary=None):
         self.gateway = gateway
+        self.router = router
         self.trips = router.tier0.trips
         self.trips.request = self.request_location
         self.trips.can_watch = lambda: self.location_enabled
@@ -64,7 +67,39 @@ class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelive
         self._heads_up_seen: set[str] = set()
         self.last_heads_up = None
         self.watch_task = None
+        self._restore_state()
         self.delivery = asyncio.create_task(self._deliver())
+
+    def _restore_state(self):
+        now = time.time()
+        trip = self.organizer.state_get("trip")
+        if isinstance(trip, dict) and isinstance(trip.get("trip"), dict):
+            saved_at = float(trip.get("saved_at") or 0)
+            if saved_at and now - saved_at <= 7200:
+                self.trips.restore(trip["trip"])
+        reply = self.organizer.state_get("last_reply")
+        if isinstance(reply, dict):
+            saved_at = float(reply.get("saved_at") or 0)
+            if not saved_at or now - saved_at <= 7200:
+                self.router.tier0.restore_reply_snapshot(reply)
+
+    def persist_state(self):
+        with contextlib.suppress(KeyError, ValueError, RuntimeError, OSError):
+            self.organizer.state_set(
+                "trip", {"saved_at": time.time(), "trip": self.trips.snapshot()}
+            )
+            self.organizer.state_set(
+                "last_reply",
+                {"saved_at": time.time(), **self.router.tier0.reply_snapshot()},
+            )
+
+    def _choice_guard(self, text):
+        correction = language.parse_correction(text)
+        if correction is None or correction.kind != "choice":
+            return False, None
+        if self.trips.has_choices():
+            return True, None
+        return True, "There's nothing to choose between."
 
     def local(self, text, request=None):
         command = text.lower().strip(" .!?")
@@ -79,6 +114,9 @@ class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelive
             if reply and reply.startswith("Saved dictation") and draft.strip():
                 self._save_draft_brief(draft)
             return reply
+        handled, choice_reply = self._choice_guard(text)
+        if handled:
+            return choice_reply
         local_reply = self._local_control(text, command)
         if local_reply is not None:
             return local_reply
@@ -89,13 +127,15 @@ class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelive
         return self.jobs.handle(text, request) or self.organizer.handle(text)
 
     def disconnect(self):
+        self.persist_state()
         self.session = None
         self.device = DeviceState()
         self.sent.clear()
         self.location_enabled = False
-        self.trips.clear()
+        self.trips.suspend()
         if self.watch_task:
             self.watch_task.cancel()
+            self.watch_task = None
 
     async def opened(self, sid, data):
         self.device = DeviceState.from_report(
@@ -134,7 +174,9 @@ class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelive
     def _set_location_mode(self, enabled: bool):
         self.location_enabled = enabled
         if not enabled:
-            self.trips.clear()
+            self.trips.suspend()
+            return
+        self.start_watch(getattr(self, "_mcp_host", None))
 
     async def close(self):
         self.disconnect()

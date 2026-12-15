@@ -83,11 +83,14 @@ class DeskWatch:
             await asyncio.sleep(20)
 
     def start_watch(self, host):
+        if host is not None:
+            self._mcp_host = host
         has_work = bool(
             self.trips.watch or self.trips.active_journey() or self.trips.stop_watch
         )
         if (
-            has_work
+            host is not None
+            and has_work
             and self.location_enabled
             and (not self.watch_task or self.watch_task.done())
         ):

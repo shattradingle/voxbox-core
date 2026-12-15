@@ -12,13 +12,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def forget_if_asked(daemon: VoxboxDaemon, transcript: str) -> None:
-    command = transcript.lower().strip(" .!?")
-    if command in {
+def is_forget_command(transcript: str) -> bool:
+    return transcript.lower().strip(" .!?") in {
         "forget this conversation",
         "clear this conversation",
         "start a new conversation",
-    }:
+    }
+
+
+def forget_if_asked(daemon: VoxboxDaemon, transcript: str) -> None:
+    if is_forget_command(transcript):
         daemon._history.clear()
 
 
@@ -33,6 +36,8 @@ def restore_history(daemon: VoxboxDaemon) -> None:
 def persist_exchange(daemon: VoxboxDaemon, transcript: str, reply: str, is_local: bool) -> None:
     desk = getattr(daemon, "desk", None)
     if desk is None:
+        return
+    if is_forget_command(transcript):
         return
     with contextlib.suppress(KeyError, ValueError, RuntimeError, OSError):
         desk.remember_context(transcript, reply, local=is_local)

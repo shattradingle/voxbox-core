@@ -162,6 +162,7 @@ class DaemonConfig:
     sample_rate: int = 16000
     web_dir: Path | None = None
     heartbeat_interval_s: float = 15.0
+    outbox_db_path: Path | None = None
 
     @classmethod
     def from_settings(
@@ -179,6 +180,7 @@ class DaemonConfig:
             tls=_has_cert_pair(cert_dir) if tls is None else bool(tls),
             cert_dir=cert_dir,
             sample_rate=settings.audio.sample_rate,
+            outbox_db_path=settings.data_dir / "outbox.db",
         )
 
 

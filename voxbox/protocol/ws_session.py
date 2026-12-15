@@ -44,6 +44,7 @@ class TransportConfig:
     single_owner: bool = False
     outbox_ttl_s: float = 48.0 * 3600.0
     outbox_max_entries: int = 2048
+    outbox_db_path: Path | None = None
 
     def __post_init__(self) -> None:
         if self.port in RESERVED_R7_PORTS:

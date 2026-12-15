@@ -6,20 +6,18 @@ import asyncio
 import logging
 import secrets
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from voxbox.brain.speech_gate import redact_secrets
 from voxbox.brain.vocabulary_live import correct_transcript
 from voxbox.brain.stream_client import EmptyStreamError, ProviderUnavailableError
 from voxbox.daemon_adapters import RealSTTAdapter
 from voxbox.daemon_turn_context import (
     forget_if_asked,
-    gate_reply,
-    persist_exchange,
     query_memory,
     restore_history,
 )
 from voxbox.daemon_turn_metrics import announce_turn_metrics, build_turn_metrics
+from voxbox.daemon_turn_reply import deliver_reply
 from voxbox.daemon_turn_trace import _finish_trace, _record_trace_brain, _start_trace
 from voxbox.daemon_types import BrainReply
 from voxbox.protocol.bus import AbortSignal
@@ -41,7 +39,6 @@ from voxbox.daemon_playback import (
     _trim_lead_in,
     broadcast_audio,
     broadcast_control,
-    publish_card,
     trigger_barge_in,
 )
 from voxbox.daemon_playback import cleanup_session as cleanup_session
@@ -307,24 +304,9 @@ async def _run_turn(
         _finish_trace(trace, aborted=True)
         return
 
-    reply_text = redact_secrets(str(getattr(raw_reply, "text", raw_reply)))[0]
-    reply_cards: list[dict[str, Any]] = list(getattr(raw_reply, "cards", []) or [])
-    persist_exchange(daemon, transcript, reply_text, local is not None)
-    spoken_text, gated_cards = gate_reply(daemon, reply_text, transcript)
-
-    await broadcast_control(daemon, {"type": "reply_open", "turn_id": turn_id})
-    await broadcast_control(daemon, {"type": "reply_delta", "turn_id": turn_id, "text": reply_text})
-    await broadcast_control(daemon, {"type": "say", "turn_id": turn_id, "text": spoken_text})
-    for card in [*reply_cards, *gated_cards]:
-        await publish_card(daemon, card)
-
-    if local is None:
-        daemon._history.append({"role": "user", "content": transcript})
-        daemon._history.append({"role": "assistant", "content": reply_text})
-        del daemon._history[:-10]
-    if daemon.desk and spoken_text:
-        daemon.components.brain.router.tier0.remember_reply(spoken=spoken_text, full_text=reply_text)
-    daemon._last_spoken = spoken_text
+    spoken_text = await deliver_reply(
+        daemon, transcript, raw_reply, local is not None, turn_id
+    )
     tts_ttfa_ms = await _stream_tts(daemon, spoken_text, turn_id, abort_sig, session_id=session_id)
     if abort_sig.aborted:
         _finish_trace(trace, aborted=True, spoke_text=spoken_text)

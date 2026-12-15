@@ -22,6 +22,12 @@ def _receive(ws, kind, *, predicate=None):
             return data
 
 
+def _settle(ws):
+    ws.send_json({"type": "ping"})
+    _receive(ws, "pong")
+    time.sleep(0.1)
+
+
 def _wait(predicate, timeout=3.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -65,6 +71,7 @@ def test_schedule_sync_and_offline_handset_ack(tmp_path):
         ws.send_json({"type": "result_ack", "event_id": "reminder:missing:1"})
         ws.send_json({"type": "ping"})
         _receive(ws, "pong")
+        time.sleep(0.1)
 
 
 def test_correction_rewrite_flows_through_desk(tmp_path):
@@ -85,6 +92,7 @@ def test_flag_interaction_and_preferences_via_desk(tmp_path):
         _receive(ws, "hello")
         ws.send_json({"type": "text", "text": "what time is it", "client_msg_id": "t1"})
         assert _wait(lambda: bool(daemon.desk.diagnostics.recent(1)))
+        _settle(ws)
         flagged = client.portal.call(daemon.desk.local, "that was wrong")
         assert flagged and flagged.startswith("Flagged")
         latest = daemon.desk.diagnostics.recent(1)[0]

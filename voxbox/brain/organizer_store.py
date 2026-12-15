@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from voxbox.brain.organizer_state import OrganizerStateMixin
 from voxbox.sqlite_util import close_local, connect_local
 
 _SCHEMA_SQL = """
@@ -92,12 +93,18 @@ CREATE TABLE IF NOT EXISTS undo_log (
     created_at REAL NOT NULL,
     undone INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS desk_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
 
 
-class OrganizerStore:
+class OrganizerStore(OrganizerStateMixin):
     def __init__(
         self,
         path: Path | str,

@@ -12,6 +12,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from voxbox.brain.spoken_time import parse_time_shift
+
 # --- Normalization ---------------------------------------------------------
 
 
@@ -141,12 +143,28 @@ _NUMBER_WORD_RE = re.compile(
 _CLOCK_HINT_RE = re.compile(r"\b(?:a\.?m\.?|p\.?m\.?|o'clock|noon|midnight)\b|^\d{1,2}:\d{2}$")
 
 
+_DAY_PREFIX_RE = re.compile(
+    r"^(?:today|tomorrow|tonight|on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))$",
+    re.I,
+)
+_DAYTIME_RE = re.compile(
+    r"^(?:today|tomorrow|tonight|(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))"
+    r"\s+(?:at\s+)?.+$",
+    re.I,
+)
+
+
 def _classify_correction_value(value: str) -> tuple[str, str]:
     v = value.lower().strip()
+    if parse_time_shift(v) is not None:
+        return "shift", "time"
     if _CLOCK_HINT_RE.search(v):
         return "time", "time"
-    if v in _DAY_WORDS or re.match(r"^on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)$", v):
+    if _DAY_PREFIX_RE.match(v):
         return "date", "date"
+    if _DAYTIME_RE.match(v):
+        return "datetime", "time"
     if _NUMBER_WORD_RE.match(v):
         return "number", "number"
     if any(w in v for w in ("one", "other", "first", "second", "bigger", "smaller", "closer", "nearer", "this")):
@@ -157,6 +175,12 @@ def _classify_correction_value(value: str) -> tuple[str, str]:
 def parse_correction(text: str) -> Correction | None:
     norm = normalize(text)
     if not norm:
+        return None
+    if re.fullmatch(
+        r"(?:correction|corrections|fix|fixes)\s+history|"
+        r"(?:what|show|list)\s+(?:did\s+i\s+correct|my\s+(?:recent\s+)?corrections|recent\s+corrections)",
+        norm,
+    ):
         return None
     m = (
         _CORRECTION_PREFIX_RE.match(norm)

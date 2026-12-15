@@ -34,6 +34,7 @@ from voxbox.brain.tier0_patterns import (
     unit_seconds,
 )
 from voxbox.brain.tier0_result import Tier0Result
+from voxbox.brain.tier0_snapshot import Tier0SnapshotMixin
 from voxbox.brain.trips import Trips
 from voxbox.brain.types import BrainContext
 from voxbox.mcp.builtin.timers import TimerStore
@@ -45,7 +46,7 @@ from voxbox.protocol.frames import CardFrame
 __all__ = ["Tier0Result", "Tier0Router"]
 
 
-class Tier0Router:
+class Tier0Router(Tier0SnapshotMixin):
     """0 ms deterministic local intent handler; strictly bypassed when confirmation is pending."""
 
     def __init__(

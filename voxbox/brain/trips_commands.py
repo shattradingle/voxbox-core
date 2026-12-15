@@ -6,10 +6,32 @@ import re
 import time
 
 
-class TripsCommands:
+from voxbox.brain.trips_choices import TripsChoicesMixin
+
+
+class TripsCommands(TripsChoicesMixin):
     """Regex-only trip phrasing helpers; state lives on the inheriting Trips."""
 
+    _LEAD_RE = re.compile(
+        r"^(?:(?:actually|no|wait|oops|i\s+meant|make\s+that|change\s+that\s+to|set\s+that\s+to)\b[,:\s]*\s*)+",
+        re.I,
+    )
+
+    @classmethod
+    def _strip_lead(cls, text):
+        return cls._LEAD_RE.sub("", text.strip(), count=1).strip()
+
+    @classmethod
+    def _choice_like(cls, text):
+        cleaned = cls._strip_lead(text)
+        return bool(cls._CHOICE_ORD_RE.fullmatch(cleaned) or cls._CHOICE_HINT_RE.fullmatch(cleaned))
+
     def command(self, text):
+        if self.has_choices() and self._choice_like(text):
+            item, error = self._candidate_choice(text)
+            if item is None:
+                return error or "Which one?"
+        text = self._strip_lead(text)
         if time.monotonic() > self.expiry:
             self.clear()
         if re.fullmatch(r"will i make it|can i get there in time|when should i leave", text, re.I):
@@ -17,6 +39,9 @@ class TripsCommands:
                 return "Where are you heading?"
             self.deadline_until = time.monotonic() + 60
             return "What time do you need to arrive?"
+        return self._watch_commands(text)
+
+    def _watch_commands(self, text):
         if re.fullmatch(r"(?:tell|remind|buzz) me (?:two|2) stops (?:before|early).*", text, re.I):
             if self._can_count_stops():
                 dest = (self.active or {}).get("destination") or self.label or "your stop"
@@ -28,23 +53,24 @@ class TripsCommands:
         ):
             self.clear()
             return "Trip cleared."
-        if re.fullmatch(
+        if not re.fullmatch(
             r"(?:buzz|tell|notify|remind)(?: me)? when (?:i['’]?m|i am|we['’]?re) (?:close|near|there)",
             text,
             re.I,
         ):
-            if not self.destination:
-                return "Where are you heading?"
-            if self.can_watch and not self.can_watch():
-                return "Turn location on in the app for an arrival watch."
-            self.watch = self.destination
-            self.watch_label = self.label or self.destination
-            self.near = False
-            self.last_stamp = None
-            return "I'll watch for two fixes within 250 metres while connected. Keep location on."
-        return None
+            return None
+        if not self.destination:
+            return "Where are you heading?"
+        if self.can_watch and not self.can_watch():
+            return "Turn location on in the app for an arrival watch."
+        self.watch = self.destination
+        self.watch_label = self.label or self.destination
+        self.near = False
+        self.last_stamp = None
+        return "I'll watch for two fixes within 250 metres while connected. Keep location on."
 
     def followup(self, text):
+        text = self._strip_lead(text)
         if time.monotonic() < self.deadline_until and (
             m := re.fullmatch(
                 r"(?:(?:by|at) )?((?:in )?\d{1,4}(?::\d\d)?(?: ?(?:am|pm|minutes?|mins?))?)",
@@ -92,23 +118,13 @@ class TripsCommands:
         ):
             return "route", {"destination": self.destination, "mode": "walk"}
         if re.fullmatch(r"(?:is it|are they|is that) (?:still )?open(?: (?:now|right now|today))?", text, re.I):
-            return "place_hours", {"destination": self.label or self.destination}
-        if self.candidates and re.fullmatch(r"(?:the )?(first|second|other)(?: one)?", text, re.I):
-            index = 0 if "first" in text.lower() else 1
-            if index < len(self.candidates):
-                item = self.candidates[index]
-                if "lat" in item and "lon" in item:
-                    self.label = item["name"]
-                    self.place = {
-                        "name": item.get("name"),
-                        "label": item.get("name"),
-                        "lat": item.get("lat"),
-                        "lon": item.get("lon"),
-                        "id": item.get("id"),
-                        "branch": item.get("branch") or item.get("address"),
-                        "opening_hours": item.get("opening_hours"),
-                    }
-                    return "how_far", {"destination": f"{item['lat']},{item['lon']}"}
+            return "place_hours", {"destination": self.destination or self.label}
+        if self.has_choices() and self._choice_like(text):
+            item, _error = self._candidate_choice(text)
+            if item is not None:
+                destination = self._select_candidate(item)
+                if destination:
+                    return "how_far", {"destination": destination}
         return None
 
     def spoken(self, text):

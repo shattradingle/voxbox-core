@@ -5,35 +5,14 @@ import re
 import sqlite3
 import uuid
 
-from voxbox.brain.spoken_time import (
-    format_clock,
-    parse_duration_seconds,
-    resolve_when,
-)
-from voxbox.mcp.builtin.timers import format_duration_words as format_duration
+from voxbox.brain.voice_corrections import VoiceCorrectionsMixin
+from voxbox.brain.voice_schedule_corrections import VoiceScheduleCorrectionsMixin
 
 _STOPWORDS = frozenset({
     "a", "an", "the", "is", "are", "was", "were", "my", "me", "i", "about",
     "on", "for", "to", "in", "of", "with", "that", "what", "did", "say", "note",
 })
 
-_UNDO_RE = re.compile(
-    r"^(?:oops\s+)?undo(?:\s+(?:that|last(?:\s+action)?|my\s+last\s+action))?$",
-    re.IGNORECASE,
-)
-_FORGET_RE = re.compile(
-    r"^(?:forget|delete|remove)\s+(?:(?P<last>that|my\s+last\s+note|last\s+note)|"
-    r"(?:my\s+)?(?:note|memory)\s+(?:about|on|for)\s+(?P<nq>.+)|"
-    r"(?:about\s+)?(?P<q>.+))$",
-    re.IGNORECASE,
-)
-_CORRECT_RE = re.compile(
-    r"^(?:correction[,:\s]+|i\s+meant\s+|"
-    r"(?:actually|no)[,\s]+(?:make\s+(?:that|it)|change\s+(?:that|it)\s+to|"
-    r"set\s+(?:that|it)\s+to|replace\s+(?:that|it)\s+with|update\s+(?:that|it)\s+to)\s+|"
-    r"(?:change|replace|update)\s+(?:that|it|my\s+last\s+note)\s+(?:to|with)\s+)(?P<body>.+)$",
-    re.IGNORECASE,
-)
 _NOTE_SAVE_RE = re.compile(
     r"^remember(?:\s+that)?[:,\s]+(?P<mem_body>.+)$"
     r"|^(?:take|make|add|save|create|write)\s+(?:a\s+)?note"
@@ -70,9 +49,7 @@ def _fts_query(query: str) -> str:
     return " OR ".join(f'"{w}"' for w in words)
 
 
-
-
-class VoiceNotes:
+class VoiceNotes(VoiceCorrectionsMixin, VoiceScheduleCorrectionsMixin):
     # --- Notes / Remember / Recall ---
 
     def _try_note_recall_cmd(self, norm: str) -> str | None:
@@ -147,15 +124,6 @@ class VoiceNotes:
 
     # --- Undo / Forget / Correction ---
 
-    def _try_undo_forget_correct_cmd(self, norm: str) -> str | None:
-        if _UNDO_RE.match(norm):
-            return self._undo_last()
-        if m := _FORGET_RE.match(norm):
-            return self._forget(m)
-        if m := _CORRECT_RE.match(norm):
-            return self._correct_last(m.group("body").strip())
-        return None
-
     def _undo_last(self) -> str:
         row = self._conn.execute(
             "SELECT * FROM undo_log WHERE undone = 0 ORDER BY id DESC LIMIT 1"
@@ -189,61 +157,3 @@ class VoiceNotes:
             ])
         return f"Forgot: {prev['body']}."
 
-    def _correct_last(self, body: str) -> str:
-        log_row = self._conn.execute(
-            "SELECT * FROM undo_log WHERE undone = 0 ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if log_row is None:
-            return "Nothing recent to correct."
-        ops = json.loads(log_row["ops_json"])
-        last_op = ops[0]
-        if last_op["table"] == "notes":
-            return self._correct_note(last_op["id"], body)
-        if last_op["table"] == "schedules":
-            return self._correct_schedule(last_op["id"], body)
-        return "Nothing recent to correct."
-
-    def _correct_note(self, note_id: str, new_body: str) -> str:
-        row = self._conn.execute("SELECT * FROM notes WHERE id = ? AND active = 1", (note_id,)).fetchone()
-        if row is None:
-            return "Nothing recent to correct."
-        prev = dict(row)
-        nxt = dict(prev, body=new_body, updated_at=self._now_ts())
-        with self._conn:
-            self._upsert_note_row(nxt)
-            self._record_undo("correct_note", f"correction to '{prev['title']}'", [
-                {"table": "notes", "id": note_id, "prev": prev, "new": nxt},
-            ])
-        return f"Updated note '{prev['title']}' to: {new_body}."
-
-    def _correct_schedule(self, sched_id: str, body: str) -> str:
-        row = self._conn.execute("SELECT * FROM schedules WHERE id = ?", (sched_id,)).fetchone()
-        if row is None:
-            return "Nothing recent to correct."
-        prev = dict(row)
-        nxt = dict(prev, updated_at=self._now_ts())
-        kind = prev["kind"]
-        if kind == "timer":
-            secs = parse_duration_seconds(body)
-            if secs is None:
-                return "Could not parse a new timer duration."
-            nxt["duration_seconds"] = secs
-            nxt["due_at"] = float(prev["created_at"]) + secs
-            msg = f"Updated {prev['label']} timer to {format_duration(secs)}."
-        elif kind == "alarm":
-            when_dt = resolve_when(body, self._now_dt())
-            if when_dt is None:
-                return "Could not parse a new alarm time."
-            nxt["time_str"] = format_clock(when_dt)
-            nxt["due_at"] = float(when_dt.timestamp())
-            msg = f"Updated alarm to {nxt['time_str']}."
-        else:
-            nxt["body"] = body
-            nxt["label"] = body[:60]
-            msg = f"Updated reminder to: {body}."
-        with self._conn:
-            self._upsert_schedule(nxt)
-            self._record_undo(f"correct_{kind}", f"correction to {kind}", [
-                {"table": "schedules", "id": sched_id, "prev": prev, "new": nxt},
-            ])
-        return msg
