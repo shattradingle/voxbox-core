@@ -16,25 +16,37 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import dev.voxbox.client.R
 import dev.voxbox.client.audio.AudioEngine
 import dev.voxbox.client.audio.AudioRoute
 import dev.voxbox.client.audio.BargeGate
 import dev.voxbox.client.audio.MediaButtonTrigger
+import dev.voxbox.client.audio.PrivacyWatchers
 import dev.voxbox.client.data.OutboxDatabase
 import dev.voxbox.client.data.OutboxEntity
 import dev.voxbox.client.data.OutboxRepository
+import dev.voxbox.client.data.DeadlineEntity
+import dev.voxbox.client.data.ScheduleDatabase
+import dev.voxbox.client.data.ScheduleRepository
+import dev.voxbox.client.data.ScheduleSyncParser
 import dev.voxbox.client.location.AndroidOnDemandLocationProvider
 import dev.voxbox.client.location.OnDemandLocationProvider
 import dev.voxbox.client.net.PairingConfig
 import dev.voxbox.client.net.PcmFraming
 import dev.voxbox.client.net.ReconnectPolicy
 import dev.voxbox.client.net.VoxboxWsClient
+import dev.voxbox.client.schedule.DeadlineNotifications
+import dev.voxbox.client.schedule.DeadlineScheduler
+import dev.voxbox.client.service.LocalCommands
 import dev.voxbox.client.ui.MainActivity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,7 +73,13 @@ class VoiceService : Service() {
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, err ->
+            Log.w(TAG, "background voice task failed", err)
+        }
+    )
+    /** Single-consumer queue so text commands are handled and queued in send order. */
+    private val commandQueue = Channel<String>(Channel.UNLIMITED)
     private val jitter = SecureRandom()
 
     private val _uiState = MutableStateFlow(VoiceUiState())
@@ -71,6 +89,12 @@ class VoiceService : Service() {
     private var outboxRepo: OutboxRepository? = null
     private val outboxSendMutex = Mutex()
     private val sentInSession = HashSet<String>()
+
+    private var scheduleDb: ScheduleDatabase? = null
+    private var scheduleRepo: ScheduleRepository? = null
+    private var localCommands: LocalCommands? = null
+    private var privacyWatchers: PrivacyWatchers? = null
+    @Volatile private var reconnectNoticeShown: Boolean = false
 
     private var audioEngine: AudioEngine? = null
     private var mediaTrigger: MediaButtonTrigger? = null
@@ -121,8 +145,13 @@ class VoiceService : Service() {
         super.onCreate()
         outboxDb = OutboxDatabase.create(this)
         outboxRepo = OutboxRepository(outboxDb!!.outboxDao())
+        scheduleDb = ScheduleDatabase.create(this)
+        scheduleRepo = ScheduleRepository(scheduleDb!!.deadlineDao())
+        localCommands = LocalCommands(this, scheduleRepo!!)
+        startCommandQueue()
         locationProvider = locationProviderOverride ?: AndroidOnDemandLocationProvider(this)
         createNotificationChannel()
+        DeadlineNotifications.ensureChannel(this)
         loadSavedPrefs()
         refreshOutboxCount()
     }
@@ -142,6 +171,7 @@ class VoiceService : Service() {
         stopSession(stopSelf = false)
         scope.cancel()
         runCatching { outboxDb?.close() }
+        runCatching { scheduleDb?.close() }
         super.onDestroy()
     }
 
@@ -229,6 +259,7 @@ class VoiceService : Service() {
             activeNetworkKey = null
             networkLost = false
         }
+        reconnectNoticeShown = false
 
         val initialRoute = AudioRoute.current(this)
         playAllowed = initialRoute == AudioRoute.HEADPHONES
@@ -247,8 +278,10 @@ class VoiceService : Service() {
         acquireWakeLock()
         startMediaTrigger()
         startAudio()
+        startPrivacyWatchers()
         watchRoute()
         watchNetwork()
+        scope.launch { scheduleRepo?.let { DeadlineScheduler.resync(this@VoiceService, it) } }
         synchronized(connLock) {
             connectSocketLocked(resetBackoff = true)
         }
@@ -287,6 +320,9 @@ class VoiceService : Service() {
         }
         routeWatcher?.stop()
         routeWatcher = null
+
+        privacyWatchers?.stop()
+        privacyWatchers = null
 
         mediaTrigger?.stop()
         mediaTrigger = null
@@ -346,17 +382,161 @@ class VoiceService : Service() {
         currentTurnSpokenText = ""
     }
 
-    /** Send a text command, persisting to Room offline outbox until outbox_ack arrives. */
+    /**
+     * Send a text command. Clock/timer/local-status commands run on-device and are never queued
+     * to the server; everything else keeps the existing Room outbox queue.
+     */
     fun sendTextCommand(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        commandQueue.trySend(clean)
+    }
+
+    /** Serializes command handling so FIFO order matches the order the user sent prompts. */
+    private fun startCommandQueue() {
+        scope.launch {
+            for (command in commandQueue) {
+                try {
+                    executeTextCommand(command)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // One failed command must not stall every later prompt in the queue.
+                    Log.w(TAG, "command failed", e)
+                }
+            }
+        }
+    }
+
+    /** Visible for testing: true when the command was handled locally (not queued). */
+    internal suspend fun executeTextCommand(clean: String): Boolean {
+        if (isMissedQuestion(clean)) {
+            publishLocalReply(buildMissedReply(), kind = "missed_reply")
+            return true
+        }
+        val local = localCommands?.handle(clean)
+        if (local != null) {
+            publishLocalReply(local, kind = "local_command")
+            return true
+        }
         val msgId = "and-${UUID.randomUUID()}"
         val payload = JSONObject().apply {
             put("type", "text")
             put("text", clean)
             put("client_msg_id", msgId)
         }.toString()
-        enqueueAndTrySend(msgId, payload)
+        val repo = outboxRepo
+        if (repo == null) return false
+        outboxSendMutex.withLock {
+            val pending = repo.enqueueAndPending(msgId, payload)
+            _uiState.update { it.copy(outboxCount = pending.size) }
+            sendPendingLocked(pending)
+        }
+        return false
+    }
+
+    internal suspend fun pendingOutboxCount(): Int = outboxRepo?.size() ?: 0
+
+    private fun isMissedQuestion(text: String): Boolean {
+        val norm = text.trim().lowercase().replace(Regex("\\s+"), " ")
+        return norm in setOf(
+            "what did i miss",
+            "what did i miss?",
+            "what have i missed",
+            "what have i missed?",
+            "anything i miss",
+            "catch me up",
+        )
+    }
+
+    /** Local reply goes straight into the transcript/silent-result list; no server round-trip. */
+    private fun publishLocalReply(text: String, kind: String) {
+        val item = SilentResult(
+            id = "local:${kind}:${System.nanoTime()}",
+            kind = kind,
+            title = if (kind == "missed_reply") "What you missed" else "Local",
+            text = text,
+            status = "local",
+        )
+        _uiState.update {
+            it.copy(
+                lastReply = text,
+                silentResults = upsertSilentResultList(it.silentResults, item),
+            )
+        }
+    }
+
+    /**
+     * Flush private playback before answering so a locked/ringing phone cannot keep speaking,
+     * and record the in-flight reply as unread (kind unread_reply) for later review.
+     */
+    private suspend fun buildMissedReply(): String {
+        val inFlight = currentTurnSpokenText.ifBlank {
+            _uiState.value.lastReply.takeIf { _uiState.value.playbackSuppressed || activeTurnId != null }.orEmpty()
+        }
+        val wasPlaying = audioEngine?.isActivelyPlaying() == true
+        audioEngine?.flushPlayback()
+        bargeGate.reset()
+        activeTurnId = null
+        currentTurnSpokenText = ""
+        if (wasPlaying && inFlight.isNotBlank()) {
+            _uiState.update { st ->
+                val unread = SilentResult(
+                    id = "unread:${System.nanoTime()}",
+                    kind = "unread_reply",
+                    title = "Unread reply",
+                    text = inFlight,
+                    status = "unread",
+                )
+                st.copy(
+                    silentResults = upsertSilentResultList(st.silentResults, unread),
+                )
+            }
+        }
+
+        val queued = outboxRepo?.pending().orEmpty()
+        val queuedTexts = queued.mapNotNull { entity ->
+            runCatching { JSONObject(entity.payloadJson).optString("text", "") }
+                .getOrNull()?.takeIf { it.isNotBlank() }
+        }
+        val now = System.currentTimeMillis()
+        // List what already fired plus anything about to fire soon, so "what did I miss" is
+        // useful while offline instead of only reporting overdue rows.
+        val deadlines = scheduleRepo?.all().orEmpty().filter {
+            it.status == "active" &&
+                (it.localFired || (it.dueAtMs > 0L && it.dueAtMs <= now + UPCOMING_DEADLINE_WINDOW_MS))
+        }
+        val deadlineParts = deadlines.take(5).map { d ->
+            val name = d.label.ifBlank { d.kind }
+            val remainingMs = d.dueAtMs - now
+            val whenText = when {
+                d.kind == "timer" && remainingMs > 0L -> "${(remainingMs / 1000L).coerceAtLeast(1L)}s left"
+                d.kind == "timer" -> "done"
+                d.localFired || (d.dueAtMs > 0L && remainingMs <= 0L) -> "overdue"
+                d.timeStr.isNotBlank() -> d.timeStr
+                else -> d.kind
+            }
+            "$name ($whenText)"
+        }
+
+        val parts = mutableListOf<String>()
+        if (inFlight.isNotBlank()) parts.add("Unread reply: ${inFlight.take(200)}")
+        if (queued.isNotEmpty()) {
+            val summary = queuedTexts.take(3).joinToString("; ").ifBlank { "${queued.size} queued" }
+            parts.add("${queued.size} prompt(s) still queued: $summary")
+        }
+        if (deadlineParts.isNotEmpty()) parts.add("Deadlines: ${deadlineParts.joinToString(", ")}")
+        if (parts.isEmpty()) parts.add("Nothing missed.")
+        return parts.joinToString(". ")
+    }
+
+    /** One-shot reconnect status shown once per reconnect cycle. */
+    internal fun applyReconnectSummary(promptCount: Int) {
+        if (promptCount <= 0 || reconnectNoticeShown) return
+        reconnectNoticeShown = true
+        val notice = "connection's back. your $promptCount prompts are running."
+        _uiState.update { it.copy(connectionNotice = notice) }
+        showSilentNotification("reconnect-summary", getString(R.string.app_name), notice)
     }
 
     /** 1-tap approval response persisted in Room outbox until outbox_ack arrives. */
@@ -424,6 +604,36 @@ class VoiceService : Service() {
         }
     }
 
+    internal suspend fun scheduleSnapshot(): List<DeadlineEntity> = scheduleRepo?.all().orEmpty()
+
+    /** Visible for testing: apply a schedule_sync frame synchronously. */
+    internal suspend fun applyScheduleFrame(obj: JSONObject) {
+        val repo = scheduleRepo ?: return
+        repo.applySnapshot(ScheduleSyncParser.parse(obj))
+        DeadlineScheduler.resync(this, repo)
+    }
+
+    /**
+     * Re-arms local alarms after reconnect and acknowledges deadlines already fired on-device.
+     * result_ack is the existing control frame the server uses to mark an event delivered; it is
+     * sent once connected so the server stops re-delivering the same deadline notification.
+     */
+    internal suspend fun syncScheduleAndAckLocallyFired() {
+        val repo = scheduleRepo ?: return
+        DeadlineScheduler.resync(this, repo)
+        val client = activeWsClient()
+        if (client == null || !client.isOpen) return
+        for (row in repo.localFired()) {
+            val ack = JSONObject().apply {
+                put("type", "result_ack")
+                put("event_id", row.protocolEventId.ifBlank { row.eventId })
+            }
+            if (client.sendJson(ack)) {
+                repo.clearLocalFired(row.eventId, row.fireSeq)
+            }
+        }
+    }
+
     private fun activeWsClient(): VoxboxWsClient? =
         synchronized(connLock) { wsClient } ?: wsClientOverrideForTest
 
@@ -442,7 +652,10 @@ class VoiceService : Service() {
     }
 
     private fun startAudio() {
-        val engine = audioEngineOverrideForTest ?: AudioEngine(this)
+        val engine = audioEngineOverrideForTest ?: AudioEngine(
+            this,
+            onPlaybackSuppressed = { reason, wasPlaying -> onPlaybackSuppressed(reason, wasPlaying) },
+        )
         audioEngine = engine
         engine.setPlaybackDoneListener { drainedTurnId ->
             mainHandler.post {
@@ -478,6 +691,50 @@ class VoiceService : Service() {
             })
         }.onFailure { err ->
             _uiState.update { it.copy(voiceState = "mic error: ${err.message}") }
+        }
+    }
+
+    private fun startPrivacyWatchers() {
+        if (privacyWatchers != null) return
+        privacyWatchers = PrivacyWatchers(this) { reason -> onPrivacyInterrupt(reason) }.apply { start() }
+    }
+
+    /**
+     * Privacy flush path used by screen-lock / incoming-call watchers and AudioEngine focus loss.
+     * Any reply that was speaking is recorded as unread so "what did I miss?" can replay it.
+     */
+    internal fun onPrivacyInterrupt(reason: String) {
+        val wasPlaying = audioEngine?.isActivelyPlaying() == true
+        flushForPrivacy(reason, wasPlaying)
+    }
+
+    internal fun onPlaybackSuppressed(reason: String, wasPlaying: Boolean) {
+        flushForPrivacy(reason, wasPlaying)
+    }
+
+    private fun flushForPrivacy(reason: String, wasPlaying: Boolean) {
+        val text = currentTurnSpokenText
+        audioEngine?.flushPlayback()
+        bargeGate.reset()
+        activeTurnId = null
+        currentTurnSpokenText = ""
+        if (wasPlaying && text.isNotBlank()) {
+            val item = SilentResult(
+                id = "unread:${System.nanoTime()}",
+                kind = "unread_reply",
+                title = "Unread reply",
+                text = text,
+                status = "unread",
+            )
+            _uiState.update { st ->
+                st.copy(
+                    playbackSuppressed = true,
+                    suppressedReason = reason,
+                    silentResults = upsertSilentResultList(st.silentResults, item),
+                )
+            }
+        } else {
+            _uiState.update { it.copy(playbackSuppressed = true, suppressedReason = reason) }
         }
     }
 
@@ -771,6 +1028,11 @@ class VoiceService : Service() {
                     activeWsClient()?.sendJson(JSONObject().put("type", "location_mode").put("enabled", true))
                 }
                 drainOutbox(resetSentTracking = true)
+                scope.launch {
+                    val queued = outboxRepo?.size() ?: 0
+                    applyReconnectSummary(queued)
+                }
+                scope.launch { syncScheduleAndAckLocallyFired() }
             }
             "state" -> _uiState.update { it.copy(voiceState = obj.optString("state", it.voiceState)) }
             "asr" -> {
@@ -840,6 +1102,7 @@ class VoiceService : Service() {
                 }
             }
             "location_request" -> handleLocationRequest()
+            "schedule_sync" -> scope.launch { applyScheduleFrame(obj) }
             "card" -> {
                 val payload = obj.optJSONObject("payload")
                 val fields = mutableListOf<Pair<String, String>>()
@@ -984,6 +1247,7 @@ class VoiceService : Service() {
     }
 
     companion object {
+        private const val TAG = "VoiceService"
         const val ACTION_START = "dev.voxbox.client.action.START"
         const val ACTION_STOP = "dev.voxbox.client.action.STOP"
         private const val CHANNEL_ID = "voxbox_voice"
@@ -992,5 +1256,7 @@ class VoiceService : Service() {
         private const val KEY_PAIRING_RAW = "pairing_raw"
         private const val KEY_LOCATION_OPT_IN = "location_opt_in"
         private const val MAX_SILENT_RESULTS = 25
+        /** Timers/reminders inside this window are reported by "what did I miss" while offline. */
+        private const val UPCOMING_DEADLINE_WINDOW_MS = 60L * 60L * 1000L
     }
 }

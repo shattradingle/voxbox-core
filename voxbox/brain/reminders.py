@@ -7,8 +7,10 @@ import uuid
 from voxbox.brain.spoken_time import (
     _plural,
     format_clock,
+    format_when_with_date,
     resolve_when,
 )
+from voxbox.brain.schedules import parse_recurrence, recurrence_text
 
 _REMINDER_SET_RE = re.compile(
     r"^(?:please\s+)?(?:remind\s+me|set\s+(?:a\s+)?reminder(?:\s+for)?)\s+(?P<body>.+)$",
@@ -49,9 +51,10 @@ class Reminders:
         return None
 
     def _create_reminder(self, body: str) -> str:
-        task, when_dt = self._split_reminder_body(body)
+        task, when_dt, rule = self._split_reminder_body(body)
         if not task:
             return "What should I remind you about?"
+        now_dt = self._now_dt()
         now_ts = self._now_ts()
         rid = f"rem-{uuid.uuid4().hex[:8]}"
         due_ts = float(when_dt.timestamp()) if when_dt is not None else None
@@ -60,6 +63,7 @@ class Reminders:
             "due_at": due_ts, "duration_seconds": None, "time_str": None,
             "status": "active", "fire_seq": 1, "delivered_seq": 0,
             "delivered_at": None, "snooze_count": 0, "created_at": now_ts, "updated_at": now_ts,
+            "recurrence": recurrence_text(rule), "recurrence_anchor": due_ts if rule else None,
         }
         with self._conn:
             self._upsert_schedule(row)
@@ -68,23 +72,36 @@ class Reminders:
             ])
         if when_dt is None:
             return f"Saved reminder: {task} (no time set)."
-        return f"Reminder set for {format_clock(when_dt)}: {task}."
+        return f"Reminder set for {format_when_with_date(when_dt, now_dt)}: {task}."
 
-    def _split_reminder_body(self, body: str) -> tuple[str, dt.datetime | None]:
+    def _split_reminder_body(
+        self, body: str
+    ) -> tuple[str, dt.datetime | None, dict | None]:
         now = self._now_dt()
         # Time-first: "<when> to/that <task>"
         m_first = re.match(r"^(?P<when>.+?)\s+(?:to|that|about)\s+(?P<task>.+)$", body, re.IGNORECASE)
-        if m_first and (when_dt := resolve_when(m_first.group("when"), now)):
-            return m_first.group("task").strip(), when_dt
+        if m_first:
+            when_part = m_first.group("when").strip()
+            if when_dt := resolve_when(when_part, now):
+                return m_first.group("task").strip(), when_dt, None
+            if rec := parse_recurrence(when_part, now):
+                return m_first.group("task").strip(), rec[1], rec[0]
+        # Task-first with a recurrence phrase anywhere: "take meds every day at 7"
+        for m in reversed(list(re.finditer(r"\b(?:every|each|daily)\b", body, re.IGNORECASE))):
+            task_part = re.sub(r"^(?:to|that)\s+", "", body[: m.start()], flags=re.IGNORECASE).strip()
+            if not task_part:
+                continue
+            if rec := parse_recurrence(body[m.start():].strip(), now):
+                return task_part, rec[1], rec[0]
         # Task-first: scan split points right-to-left so "turn in report in 20m" works.
         split_re = re.compile(r"\s+(?=(?:in|at|today|tomorrow|tonight|on|this)\b)", re.IGNORECASE)
         for m in reversed(list(split_re.finditer(body))):
             task_part = re.sub(r"^to\s+", "", body[: m.start()], flags=re.IGNORECASE).strip()
             when_part = body[m.end() :].strip()
             if task_part and (when_dt := resolve_when(when_part, now)):
-                return task_part, when_dt
+                return task_part, when_dt, None
         clean_task = re.sub(r"^(?:to|that)\s+", "", body, flags=re.IGNORECASE).strip()
-        return clean_task, None
+        return clean_task, None, None
 
     def _list_reminders(self) -> str:
         rows = self._conn.execute(

@@ -6,8 +6,12 @@ import time
 from urllib.parse import parse_qs, urlsplit
 import contextlib
 
+from voxbox.brain.trips_commands import TripsCommands
 
-class Trips:
+
+class Trips(TripsCommands):
+    ALERT_SLACK_MIN = 2.0
+
     def __init__(self):
         self.fresh = asyncio.Event()
         self.request = None
@@ -25,6 +29,11 @@ class Trips:
         self.expiry = time.monotonic() + 7200
         self.last_stamp = None
         self.near = False
+        self.place = None
+        self.active = None
+        self.transit_legs = []
+        self.transit_stops = []
+        self.stop_watch = None
         self.fresh.clear()
 
     def update(self, data):
@@ -58,94 +67,11 @@ class Trips:
             return self.fix[0]
         return None
 
-    def command(self, text):
-        if time.monotonic() > self.expiry:
-            self.clear()
-        if re.fullmatch(r"will i make it|can i get there in time|when should i leave", text, re.I):
-            if not self.destination:
-                return "Where are you heading?"
-            self.deadline_until = time.monotonic() + 60
-            return "What time do you need to arrive?"
-        if re.fullmatch(r"(?:tell|remind|buzz) me (?:two|2) stops (?:before|early).*", text, re.I):
-            return "I can watch distance, but I don't have live stop progress."
-        if re.fullmatch(
-            r"(stop tracking(?: this trip)?|cancel (?:the )?trip|end trip)", text, re.I
-        ):
-            self.clear()
-            return "Trip cleared."
-        if re.fullmatch(
-            r"(?:buzz|tell|notify|remind)(?: me)? when (?:i['’]?m|i am|we['’]?re) (?:close|near|there)",
-            text,
-            re.I,
-        ):
-            if not self.destination:
-                return "Where are you heading?"
-            if self.can_watch and not self.can_watch():
-                return "Turn location on in the app for an arrival watch."
-            self.watch = self.destination
-            self.watch_label = self.label or self.destination
-            self.near = False
-            self.last_stamp = None
-            return "I'll watch for two fixes within 250 metres while connected. Keep location on."
-        return None
-
-    def followup(self, text):
-        if time.monotonic() < self.deadline_until and (
-            m := re.fullmatch(
-                r"(?:(?:by|at) )?((?:in )?\d{1,4}(?::\d\d)?(?: ?(?:am|pm|minutes?|mins?))?)",
-                text,
-                re.I,
-            )
-        ):
-            return "leave_by", {"destination": self.destination, "arrive_by": m[1]}
-        if m := re.fullmatch(
-            r"(?:will i make it|can i get there|when (?:should|do) i leave) (?:by |for )?(.+)",
-            text,
-            re.I,
-        ):
-            return "leave_by", {"destination": self.destination, "arrive_by": m[1]}
-        if m := re.fullmatch(
-            r"(?:can i (?:get to|make it to)|will i reach) (.+?) by (.+)", text, re.I
-        ):
-            return "leave_by", {"destination": m[1], "arrive_by": m[2]}
-        if re.fullmatch(
-            r"(?:what about |and )?(?:by |on the )?(bus|tube|train|transit|public transport)",
-            text,
-            re.I,
-        ):
-            return "transit", {"destination": self.destination}
-        if re.fullmatch(
-            r"how far(?: now)?|how far (?:away )?is (?:it|that)|how much further", text, re.I
-        ):
-            return "how_far", {"destination": self.destination}
-        if m := re.fullmatch(
-            r"(?:what about |and |by )?(walking|on foot|cycling|bike|car|driving|take me there|directions)",
-            text,
-            re.I,
-        ):
-            mode = {"car": "drive", "driving": "drive", "bike": "cycle", "cycling": "cycle"}.get(
-                m[1].lower(), "walk"
-            )
-            return "route", {"destination": self.destination, "mode": mode}
-        if self.candidates and re.fullmatch(r"(?:the )?(first|second|other)(?: one)?", text, re.I):
-            index = 0 if "first" in text.lower() else 1
-            if index < len(self.candidates):
-                item = self.candidates[index]
-                if "lat" in item and "lon" in item:
-                    self.label = item["name"]
-                    return "how_far", {"destination": f"{item['lat']},{item['lon']}"}
-        return None
-
-    def spoken(self, text):
-        return re.sub(
-            r"-?\d{1,2}\.\d{3,},\s*-?\d{1,3}\.\d{3,}",
-            lambda _: self.label or "your destination",
-            text,
-        )
-
     def remember(self, destination, result):
         self.deadline_until = 0
         state = result.state
+        if not isinstance(state, dict):
+            state = {}
         self.leave_at = None
         if (result.ok and state.get("feasible") and not state.get("estimated")
                 and state.get("slack_min") is not None):
@@ -160,19 +86,97 @@ class Trips:
         if not re.match(r"^-?\d+\.\d+,", destination):
             self.label = state.get("destination") or destination
         params = parse_qs(urlsplit(state.get("map_url") or "").query)
+        lat = params.get("lat", [None])[0]
+        lon = params.get("lon", [None])[0]
         self.destination = (
-            f"{params['lat'][0]},{params['lon'][0]}"
-            if "lat" in params and "lon" in params
-            else destination
+            f"{lat},{lon}" if lat is not None and lon is not None else destination
         )
+        self._remember_place(destination, state, lat, lon)
+        self._record_leave_by(destination, state)
 
-    def reminder(self):
-        if not self.leave_at or not self.label or time.monotonic() > self.expiry:
+    def _remember_place(self, destination, state, lat, lon):
+        if "lat" in state and "lon" in state:
+            plat, plon = state["lat"], state["lon"]
+        elif lat is not None and lon is not None:
+            plat, plon = float(lat), float(lon)
+        else:
+            plat, plon = None, None
+        self.place = {
+            "name": state.get("destination") or self.label or destination,
+            "label": self.label or state.get("destination") or destination,
+            "lat": plat,
+            "lon": plon,
+            "id": state.get("place_id") or state.get("id"),
+            "branch": state.get("branch"),
+            "opening_hours": state.get("opening_hours"),
+        }
+
+    def _record_leave_by(self, destination, state):
+        if "feasible" not in state or "arrive_by" not in state:
+            return
+        now = time.monotonic()
+        if self.active is None or now > self.active["expiry"]:
+            self.active = {
+                "destination": state.get("destination") or self.label or destination,
+                "arrive_by": state.get("arrive_by"),
+                "mode": state.get("mode"),
+                "buffer": state.get("buffer_min"),
+                "expiry": now + 7200,
+                "feasible": bool(state.get("feasible")),
+                "slack": state.get("slack_min"),
+                "warned": False,
+            }
+        else:
+            self.active["feasible"] = bool(state.get("feasible"))
+            self.active["slack"] = state.get("slack_min")
+            self.active["expiry"] = now + 7200
+        self.transit_legs = list(state.get("legs") or [])
+        self.transit_stops = list(state.get("stops") or [])
+
+    def active_journey(self):
+        if self.active and time.monotonic() > self.active["expiry"]:
+            self.active = None
+        return self.active
+
+    def recompute_alert(self, result, now_monotonic):
+        active = self.active
+        if active is None:
             return None
-        minutes = int((self.leave_at - time.monotonic()) / 60)
-        if minutes < 1:
+        if now_monotonic > active["expiry"]:
+            self.active = None
             return None
-        return f"remind me in {minutes} minutes to leave for {self.label}"
+        state = getattr(result, "state", None)
+        if not isinstance(state, dict) or "feasible" not in state:
+            return None
+        new_feasible = bool(state.get("feasible"))
+        new_slack = state.get("slack_min")
+        alert = None
+        if active["feasible"] and not active["warned"]:
+            if not new_feasible:
+                alert = f"heads up — you may not make {active['destination']} by {active['arrive_by'] or 'then'} any more."
+            elif new_slack is not None and new_slack < self.ALERT_SLACK_MIN:
+                alert = f"heads up — only {round(new_slack)} minutes of slack left for {active['destination']}."
+            if alert:
+                active["warned"] = True
+        active["feasible"] = new_feasible
+        active["slack"] = new_slack
+        return alert
+
+    def _fix_reliable(self):
+        if not self.fix:
+            return False
+        _, stamp, acc = self.fix
+        if time.time() * 1000 - stamp > 120000:
+            return False
+        return acc <= 150
+
+    def _can_count_stops(self):
+        active = self.active_journey()
+        if not active or active.get("mode") != "transit":
+            return False
+        if len(self.transit_stops) < 3:
+            return False
+        return self._fix_reliable()
 
     def check(self, distance, stamp):
         if not self.watch or stamp == self.last_stamp:

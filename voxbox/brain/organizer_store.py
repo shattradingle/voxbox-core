@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import json
-import sqlite3
 import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from voxbox.sqlite_util import close_local, connect_local
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schedules (
@@ -25,10 +25,36 @@ CREATE TABLE IF NOT EXISTS schedules (
     delivered_at REAL,
     snooze_count INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    recurrence TEXT,
+    recurrence_anchor REAL,
+    sync_rev INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_due
     ON schedules(status, due_at, delivered_seq, fire_seq);
+
+CREATE TABLE IF NOT EXISTS schedule_tombstones (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    label TEXT,
+    body TEXT,
+    due_at REAL,
+    time_str TEXT,
+    recurrence TEXT,
+    fire_seq INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'deleted',
+    updated_at REAL,
+    deleted_at REAL NOT NULL,
+    sync_rev INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tombstones_sync
+    ON schedule_tombstones(sync_rev);
+
+CREATE TABLE IF NOT EXISTS sync_revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO sync_revision(id, revision) VALUES (1, 0);
 
 CREATE TABLE IF NOT EXISTS notes (
     id TEXT PRIMARY KEY,
@@ -91,13 +117,46 @@ class OrganizerStore:
             p.parent.mkdir(parents=True, exist_ok=True)
             self.db_path = p
             conn_target = str(p)
-        self._conn = sqlite3.connect(conn_target, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._conn = connect_local(conn_target)
         with self._lock, self._conn:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=FULL")
-            self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_schedules()
+
+    def _migrate_schedules(self) -> None:
+        """Add columns introduced after the original schedules schema (additive only)."""
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(schedules)").fetchall()}
+        if "recurrence" not in cols:
+            self._conn.execute("ALTER TABLE schedules ADD COLUMN recurrence TEXT")
+        if "recurrence_anchor" not in cols:
+            self._conn.execute("ALTER TABLE schedules ADD COLUMN recurrence_anchor REAL")
+        if "sync_rev" not in cols:
+            self._conn.execute(
+                "ALTER TABLE schedules ADD COLUMN sync_rev INTEGER NOT NULL DEFAULT 0"
+            )
+        # Older DBs have no sync index; CREATE INDEX IF NOT EXISTS in the schema
+        # ran against the pre-migration table, so make sure it exists now.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_schedules_sync ON schedules(sync_rev)"
+        )
+        legacy = self._conn.execute(
+            "SELECT COUNT(*) FROM schedules WHERE sync_rev = 0"
+        ).fetchone()[0]
+        if legacy:
+            rev = self._next_revision()
+            self._conn.execute(
+                "UPDATE schedules SET sync_rev = ? WHERE sync_rev = 0", (rev,)
+            )
+
+    def _next_revision(self) -> int:
+        self._conn.execute("UPDATE sync_revision SET revision = revision + 1 WHERE id = 1")
+        row = self._conn.execute("SELECT revision FROM sync_revision WHERE id = 1").fetchone()
+        return int(row[0])
+
+    def current_revision(self) -> int:
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute("SELECT revision FROM sync_revision WHERE id = 1").fetchone()
+            return int(row[0]) if row else 0
 
     def _now_dt(self) -> dt.datetime:
         return self._now_fn()
@@ -114,9 +173,7 @@ class OrganizerStore:
             if self._closed:
                 return
             self._closed = True
-            with contextlib.suppress(sqlite3.Error):
-                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            self._conn.close()
+            close_local(self._conn)
 
     # --- Low-level persistence & undo snapshot helpers ---
 
@@ -129,7 +186,7 @@ class OrganizerStore:
     def _apply_snapshot(self, table: str, row_id: str, snap: dict[str, Any] | None) -> None:
         if table == "schedules":
             if snap is None:
-                self._conn.execute("DELETE FROM schedules WHERE id = ?", (row_id,))
+                self._delete_schedule(row_id)
             else:
                 self._upsert_schedule(snap)
         elif table == "notes":
@@ -146,18 +203,40 @@ class OrganizerStore:
             )
 
     def _upsert_schedule(self, r: dict[str, Any]) -> None:
+        rev = self._next_revision()
+        r["sync_rev"] = rev
         self._conn.execute(
             "INSERT OR REPLACE INTO schedules("
             "id, kind, label, body, due_at, duration_seconds, time_str, status, "
-            "fire_seq, delivered_seq, delivered_at, snooze_count, created_at, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "fire_seq, delivered_seq, delivered_at, snooze_count, created_at, updated_at, "
+            "recurrence, recurrence_anchor, sync_rev"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 r["id"], r["kind"], r["label"], r["body"], r["due_at"],
                 r["duration_seconds"], r["time_str"], r["status"], r["fire_seq"],
                 r["delivered_seq"], r["delivered_at"], r["snooze_count"],
                 r["created_at"], r["updated_at"],
+                r.get("recurrence"), r.get("recurrence_anchor"), rev,
             ),
         )
+
+    def _delete_schedule(self, row_id: str) -> None:
+        row = self._conn.execute("SELECT * FROM schedules WHERE id = ?", (row_id,)).fetchone()
+        if row is None:
+            return
+        rev = self._next_revision()
+        now_ts = self._now_ts()
+        self._conn.execute(
+            "INSERT OR REPLACE INTO schedule_tombstones("
+            "id, kind, label, body, due_at, time_str, recurrence, fire_seq, status, "
+            "updated_at, deleted_at, sync_rev"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'deleted', ?, ?, ?)",
+            (
+                row["id"], row["kind"], row["label"], row["body"], row["due_at"],
+                row["time_str"], row["recurrence"], row["fire_seq"], now_ts, now_ts, rev,
+            ),
+        )
+        self._conn.execute("DELETE FROM schedules WHERE id = ?", (row_id,))
 
     def _upsert_note_row(self, r: dict[str, Any]) -> None:
         self._conn.execute(

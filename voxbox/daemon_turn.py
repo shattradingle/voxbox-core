@@ -11,13 +11,18 @@ from typing import TYPE_CHECKING, Any
 from voxbox.brain.speech_gate import redact_secrets
 from voxbox.brain.stream_client import EmptyStreamError, ProviderUnavailableError
 from voxbox.daemon_adapters import RealSTTAdapter
-from voxbox.daemon_factory import read_rss_mb
-from voxbox.daemon_types import BrainReply, TurnMetrics
-from voxbox.protocol.bus import AbortSignal
-from voxbox.protocol.frames import (
-    MetricsFrame,
-    TTSAudioFrame,
+from voxbox.daemon_turn_context import (
+    forget_if_asked,
+    gate_reply,
+    persist_exchange,
+    query_memory,
+    restore_history,
 )
+from voxbox.daemon_turn_metrics import announce_turn_metrics, build_turn_metrics
+from voxbox.daemon_turn_trace import _finish_trace, _record_trace_brain, _start_trace
+from voxbox.daemon_types import BrainReply
+from voxbox.protocol.bus import AbortSignal
+from voxbox.protocol.frames import TTSAudioFrame
 from voxbox.protocol.transport_ws import BinaryAudioFrame
 
 if TYPE_CHECKING:
@@ -195,16 +200,6 @@ async def start_text_turn(
     return task
 
 
-def _query_memory(daemon: VoxboxDaemon, transcript: str) -> list[Any]:
-    if daemon.components.memory is None:
-        return []
-    try:
-        return list(daemon.components.memory.search(transcript, limit=6))
-    except (RuntimeError, ValueError, OSError) as exc:
-        logger.debug("Memory search skipped for turn: %s", exc)
-        return []
-
-
 async def _stream_tts(
     daemon: VoxboxDaemon,
     spoken_text: str,
@@ -277,6 +272,9 @@ async def _run_turn(
     daemon._current_turn_id = turn_id
     abort_sig = daemon._abort_signal
     t_start = time.perf_counter()
+    forget_if_asked(daemon, transcript)
+    trace = _start_trace(daemon, session_id, transcript, vad_ms, stt_ms)
+    restore_history(daemon)
     await broadcast_control(
         daemon, {"type": "asr", "text": transcript, "is_final": True, "turn_id": turn_id}
     )
@@ -284,7 +282,7 @@ async def _run_turn(
     context = {
         "turn_id": turn_id,
         "history": list(daemon._history[-10:]),
-        "memory_snippets": [] if local is not None else _query_memory(daemon, transcript),
+        "memory_snippets": [] if local is not None else query_memory(daemon, transcript),
         "abort_signal": abort_sig,
         "stop_event": abort_sig,
     }
@@ -299,12 +297,15 @@ async def _run_turn(
     if daemon.desk:
         daemon.desk.start_watch(daemon.components.mcp_host)
     llm_ttft_ms = (time.perf_counter() - t_llm) * 1000.0
+    _record_trace_brain(trace, local, daemon, raw_reply, llm_ttft_ms)
     if abort_sig.aborted:
+        _finish_trace(trace, aborted=True)
         return
 
     reply_text = redact_secrets(str(getattr(raw_reply, "text", raw_reply)))[0]
     reply_cards: list[dict[str, Any]] = list(getattr(raw_reply, "cards", []) or [])
-    spoken_text, gated_cards = daemon.components.speech_gate.gate(reply_text)
+    persist_exchange(daemon, transcript, reply_text, local is not None)
+    spoken_text, gated_cards = gate_reply(daemon, reply_text, transcript)
 
     await broadcast_control(daemon, {"type": "reply_open", "turn_id": turn_id})
     await broadcast_control(daemon, {"type": "reply_delta", "turn_id": turn_id, "text": reply_text})
@@ -321,21 +322,20 @@ async def _run_turn(
     daemon._last_spoken = spoken_text
     tts_ttfa_ms = await _stream_tts(daemon, spoken_text, turn_id, abort_sig, session_id=session_id)
     if abort_sig.aborted:
+        _finish_trace(trace, aborted=True, spoke_text=spoken_text)
         return
 
-    metrics = TurnMetrics(
+    metrics = build_turn_metrics(
         turn_id=turn_id,
         vad_ms=vad_ms,
         stt_ms=stt_ms,
         llm_ttft_ms=llm_ttft_ms,
         tts_ttfa_ms=tts_ttfa_ms,
-        total_ms=(time.perf_counter() - t_start) * 1000.0 + vad_ms + stt_ms,
-        rss_mb=read_rss_mb(),
+        t_start=t_start,
     )
     daemon._turn_count += 1
     daemon._last_metrics = metrics
-    daemon.frame_bus.put_nowait(MetricsFrame(metrics=metrics.to_dict(), turn_id=turn_id))
-    await broadcast_control(daemon, metrics.to_frame())
-    await broadcast_control(daemon, {"type": "playback_done", "turn_id": turn_id})
-    if not getattr(daemon, "_playback_active", False):
-        await broadcast_control(daemon, {"type": "state", "state": "listening"})
+    _finish_trace(
+        trace, spoke_text=spoken_text, tts_ttfa_ms=tts_ttfa_ms, total_ms=metrics.total_ms
+    )
+    await announce_turn_metrics(daemon, metrics, turn_id)

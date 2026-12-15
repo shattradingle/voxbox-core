@@ -58,6 +58,14 @@ def format_clock(when: dt.datetime) -> str:
     return f"{hour_12}:{when.strftime('%M %p')}"
 
 
+def format_when_with_date(when: dt.datetime, now: dt.datetime) -> str:
+    """Clock for same-day times, weekday + date + clock for any other day."""
+    clock = format_clock(when)
+    if when.date() == now.date():
+        return clock
+    return f"{when.strftime('%a')} {when.day} {when.strftime('%b')} at {clock}"
+
+
 def _plural(count: int, word: str) -> str:
     return f"{count} {word}" + ("" if count == 1 else "s")
 

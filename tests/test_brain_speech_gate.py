@@ -97,3 +97,47 @@ async def test_speech_gate_pushes_card_to_dashbus_subscriber() -> None:
         received = await sub.get(timeout=1.0)
         assert received.id == res.card.id
         assert received.kind == "detail"
+
+
+# ---------------------------------------------------------------------------
+# Spoken personality + modifier integration
+# ---------------------------------------------------------------------------
+
+
+def test_speech_gate_applies_default_two_sentence_personality() -> None:
+    res = gateForSpeech("Certainly! One. Two. Three. Four.")
+    assert res.spoken == "One. Two."
+    assert res.full_text.startswith("Certainly!")
+    assert res.truncated is True
+
+
+def test_speech_gate_modifier_shortens_and_how_adds_evidence() -> None:
+    short = gateForSpeech("One. Two. Three.", user_text="short version please")
+    assert short.spoken == "One."
+
+    how = gateForSpeech(
+        "It will rain later.",
+        user_text="how do you know?",
+        evidence="BBC Weather",
+    )
+    assert how.spoken.startswith("Based on BBC Weather")
+
+    honest = gateForSpeech("It will rain later.", modifier="how do you know?")
+    assert "don't have a fresh source" in honest.spoken
+
+
+def test_speech_gate_does_not_repeat_user_question() -> None:
+    res = gateForSpeech(
+        "What's the weather? It's raining and about ten degrees.",
+        user_text="What's the weather?",
+    )
+    assert res.spoken == "It's raining and about ten degrees."
+
+
+def test_speech_gate_uses_persisted_style_prefs(tmp_path) -> None:
+    from voxbox.brain.style import StylePrefs
+
+    prefs = StylePrefs(path=tmp_path / "style.json")
+    prefs.set_default_mode("short")
+    res = gateForSpeech("One. Two. Three.", prefs=prefs)
+    assert res.spoken == "One."

@@ -8,116 +8,41 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
+from voxbox.brain import language
 from voxbox.brain.speech_gate import gateForSpeech
+from voxbox.brain.style import detect_modifier
+from voxbox.brain.tier0_patterns import (
+    _ALARM_CANCEL_RE,
+    _ALARM_LIST_RE,
+    _ALARM_SET_RE,
+    _DATE_RE,
+    _DETAILS_RE,
+    _HOW_FAR_RE,
+    _MODE_RE,
+    _REPEAT_RE,
+    _ROUTE_RE,
+    _STOP_RE,
+    _TIME_RE,
+    _TIMER_CANCEL_RE,
+    _TIMER_LIST_RE,
+    _TIMER_SET_RE,
+    _TRANSIT_RE,
+    _WHERE_AM_I_RE,
+    normalize_text,
+    unit_seconds,
+)
+from voxbox.brain.tier0_result import Tier0Result
 from voxbox.brain.trips import Trips
-from voxbox.brain.types import BrainContext, BrainResult
+from voxbox.brain.types import BrainContext
 from voxbox.mcp.builtin.timers import TimerStore
 from voxbox.mcp.host import MCPHost
 from voxbox.mcp.safety import SpeculativeSideEffectError
 from voxbox.protocol.bus import DashBus
 from voxbox.protocol.frames import CardFrame
 
-_STOP_RE = re.compile(
-    r"^(?:stop|cancel|shut\s+up|be\s+quiet|quiet|never\s*mind|nvm|abort|halt)(?:\s+please)?$",
-    re.IGNORECASE,
-)
-_REPEAT_RE = re.compile(
-    r"^(?:repeat(?:\s+that)?|say\s+that\s+again|what\s+did\s+you\s+say|come\s+again|pardon)$",
-    re.IGNORECASE,
-)
-_DETAILS_RE = re.compile(
-    r"^(?:wdym|what\s+do\s+you\s+mean|details|more\s+details|tell\s+me\s+more|explain\s+that|expand)$",
-    re.IGNORECASE,
-)
-_TIME_RE = re.compile(
-    r"^(?:what(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+)?time(?:\s+is\s+it)?(?:\s+now)?|time\s+now|current\s+time|time)$",
-    re.IGNORECASE,
-)
-_DATE_RE = re.compile(
-    r"^(?:what(?:'s|\s+is)?\s+(?:the\s+)?(?:date|day)(?:\s+(?:today|is\s+it))?|today(?:'s)?\s+date|what\s+day\s+is\s+it)$",
-    re.IGNORECASE,
-)
-_TIMER_SET_RE = re.compile(
-    r"^(?:set\s+(?:a\s+)?)?timer\s+(?:for\s+)?(?P<num>\d+)\s*(?P<unit>seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)(?:\s+(?:for|called|named)\s+(?P<label>.+))?$",
-    re.IGNORECASE,
-)
-_TIMER_LIST_RE = re.compile(
-    r"^(?:list\s+(?:my\s+)?timers?|what\s+timers?\s+(?:are\s+)?(?:set|running)|how\s+long\s+(?:is\s+)?left\s+on\s+(?:my\s+)?timer)$",
-    re.IGNORECASE,
-)
-_TIMER_CANCEL_RE = re.compile(
-    r"^(?:cancel|delete|clear|stop)\s+(?:my\s+|the\s+)?timer(?:\s+(?P<tid>\S+))?$",
-    re.IGNORECASE,
-)
-_ALARM_SET_RE = re.compile(
-    r"^(?:set\s+(?:an?\s+)?)?alarm\s+(?:for\s+)?(?P<time>\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)(?:\s+(?:for|called|named)\s+(?P<label>.+))?$",
-    re.IGNORECASE,
-)
-_ALARM_LIST_RE = re.compile(
-    r"^(?:list\s+(?:my\s+)?alarms?|what\s+alarms?\s+(?:are\s+)?set)$",
-    re.IGNORECASE,
-)
-_ALARM_CANCEL_RE = re.compile(
-    r"^(?:cancel|delete|clear)\s+(?:my\s+|the\s+)?alarm(?:\s+(?P<aid>\S+))?$",
-    re.IGNORECASE,
-)
-_HOW_FAR_RE = re.compile(
-    r"^how\s+far(?:\s+away)?\s+(?:(?:(?:am\s+i|is\s+it)\s+)?(?:from|to)\s+"
-    r"(?P<dest>.+)|is\s+(?P<place>.+?)(?:\s+from\s+me)?)$",
-    re.IGNORECASE,
-)
-_WHERE_AM_I_RE = re.compile(r"^(?:where\s+am\s+i(?:\s+right\s+now)?|my\s+location|current\s+location)$", re.IGNORECASE)
-_ROUTE_RE = re.compile(
-    r"^(?:(?:walk|walking|drive|driving|cycle|cycling)\s+)?(?:route|directions)\s+to\s+(?P<dest>.+)$",
-    re.IGNORECASE,
-)
-_TRANSIT_RE = re.compile(
-    r"^(?:bus|train|tube|transit)\s+(?:to\s+)?(?P<dest>.+)$",
-    re.IGNORECASE,
-)
-_MODE_RE = re.compile(r"^(?:(?P<cmd>mute|unmute|status|ping))$", re.IGNORECASE)
-
-
-def _normalize(text: str) -> str:
-    return re.sub(r"[?!.,]+$", "", text.strip()).strip()
-
-
-def _unit_seconds(unit: str) -> int:
-    u = unit.lower()
-    if u.startswith("h"):
-        return 3600
-    if u.startswith("m"):
-        return 60
-    return 1
-
-
-@dataclass(slots=True)
-class Tier0Result:
-    """Deterministic Tier 0 dispatch outcome."""
-
-    intent: str
-    spoken: str
-    full_text: str
-    action: str | None = None
-    card: CardFrame | None = None
-    latency_ms: float = 0.0
-
-    def to_brain_result(self) -> BrainResult:
-        return BrainResult(
-            tier=0,
-            spoken=self.spoken,
-            full_text=self.full_text,
-            provider="local",
-            model="tier0",
-            ttft_ms=self.latency_ms,
-            total_ms=self.latency_ms,
-            card=self.card,
-            action=self.action,
-            intent=self.intent,
-        )
+__all__ = ["Tier0Result", "Tier0Router"]
 
 
 class Tier0Router:
@@ -138,6 +63,8 @@ class Tier0Router:
         self._now_dt = now_dt_fn or dt.datetime.now
         self._last_spoken: str = ""
         self._last_full: str = ""
+        self._last_geo_intent: str | None = None
+        self._last_geo_mode: str | None = None
 
     def remember_reply(self, *, spoken: str, full_text: str | None = None) -> None:
         self._last_spoken = spoken
@@ -158,6 +85,25 @@ class Tier0Router:
             self.dash_bus.publish(card)
         return card
 
+    def _details_reply(self) -> Tier0Result:
+        """Speak a capped slice of the last full reply and push the rest to a card."""
+        if not self._last_full:
+            return Tier0Result(intent="details", spoken="No extra details yet.", full_text="")
+        gated = gateForSpeech(
+            self._last_full,
+            max_sentences=3,
+            dash_bus=self.dash_bus,
+            card_title="Full Details",
+            card_kind="details",
+            force_card=True,
+        )
+        return Tier0Result(
+            intent="details",
+            spoken=gated.spoken,
+            full_text=gated.full_text,
+            card=gated.card,
+        )
+
     def _handle_clock_and_history(self, norm: str) -> Tier0Result | None:
         if _STOP_RE.match(norm):
             return Tier0Result(intent="stop", spoken="", full_text="", action="stop")
@@ -165,22 +111,7 @@ class Tier0Router:
             msg = self._last_spoken or "Nothing to repeat yet."
             return Tier0Result(intent="repeat", spoken=msg, full_text=msg)
         if _DETAILS_RE.match(norm):
-            if not self._last_full:
-                return Tier0Result(intent="details", spoken="No extra details yet.", full_text="")
-            gated = gateForSpeech(
-                self._last_full,
-                max_sentences=3,
-                dash_bus=self.dash_bus,
-                card_title="Full Details",
-                card_kind="details",
-                force_card=True,
-            )
-            return Tier0Result(
-                intent="details",
-                spoken=gated.spoken,
-                full_text=gated.full_text,
-                card=gated.card,
-            )
+            return self._details_reply()
         if _TIME_RE.match(norm):
             now = self._now_dt()
             hour_12 = now.strftime("%I").lstrip("0") or "12"
@@ -197,7 +128,7 @@ class Tier0Router:
         if m := _TIMER_SET_RE.match(norm):
             if speculative:
                 raise SpeculativeSideEffectError("Cannot set timer during speculative prefill")
-            secs = int(m.group("num")) * _unit_seconds(m.group("unit"))
+            secs = int(m.group("num")) * unit_seconds(m.group("unit"))
             label = (m.group("label") or "timer").strip()
             out = self.timer_store.set_timer(secs, label=label)
             return Tier0Result(intent="timer_set", spoken=out["summary"], full_text=out["summary"])
@@ -237,6 +168,39 @@ class Tier0Router:
             return Tier0Result(intent=f"mode_{cmd}", spoken=spoken, full_text=spoken, action=cmd)
         return None
 
+    def _handle_controls(self, norm: str) -> Tier0Result | None:
+        ctrl = language.parse_control(norm)
+        if ctrl is None:
+            return self._style_modifier(norm)
+        action = ctrl.action
+        if action in ("stop", "never_mind"):
+            return Tier0Result(intent="stop", spoken="", full_text="", action="stop")
+        if action == "repeat":
+            msg = self._last_spoken or "Nothing to repeat yet."
+            return Tier0Result(intent="repeat", spoken=msg, full_text=msg)
+        if action == "deeper":
+            return self._details_reply()
+        if styled := self._style_modifier(norm):
+            return styled
+        # Not actionable locally: surface the canonical intent/action without crashing.
+        intent = "preference" if action == "less" else f"control_{action}"
+        return Tier0Result(intent=intent, spoken="", full_text="", action=action)
+
+    def _style_modifier(self, norm: str) -> Tier0Result | None:
+        modifier = detect_modifier(norm)
+        if modifier is None or not re.fullmatch(
+            rf"(?:please\s+)?{re.escape(modifier.phrase)}(?:\s+please)?",
+            norm.strip(),
+            re.IGNORECASE,
+        ):
+            return None
+        source = self._last_full or self._last_spoken
+        return Tier0Result(
+            intent=f"style_{modifier.mode}",
+            spoken=source or "Nothing to expand on yet.",
+            full_text=source,
+        )
+
     def _geo_intent(self, norm: str) -> tuple[str | None, dict[str, Any]]:
         if follow := self.trips.followup(norm):
             return follow
@@ -249,7 +213,28 @@ class Tier0Router:
             return "route", {"destination": m.group("dest").strip(), "mode": mode}
         if m := _TRANSIT_RE.match(norm):
             return "transit", {"destination": m.group("dest").strip()}
-        return None, {}
+        return self._language_geo(norm) or (None, {})
+
+    def _language_geo(self, norm: str) -> tuple[str | None, dict[str, Any]] | None:
+        ctx = language.ConversationContext(
+            destination=self.trips.destination or self.trips.label,
+            intent=self._last_geo_intent,
+            mode=self._last_geo_mode,
+        )
+        if geo := language.parse_geo(norm, ctx):
+            dest = geo.destination or self.trips.destination or self.trips.label
+            args: dict[str, Any] = {}
+            if geo.intent in ("how_far", "nearest", "route", "transit"):
+                args["destination"] = dest
+            if geo.mode:
+                args["mode"] = geo.mode
+            tool = "how_far" if geo.intent == "nearest" else geo.intent
+            return tool, args
+        follow = language.parse_followup(norm, ctx)
+        if follow and follow.kind == "rerun" and follow.destination:
+            intent = follow.intent or self._last_geo_intent or "how_far"
+            return intent, {"destination": follow.destination}
+        return None
 
     async def _handle_quick_geo(self, norm: str, speculative: bool) -> Tier0Result | None:
         if self.mcp_host is None:
@@ -272,6 +257,8 @@ class Tier0Router:
             return Tier0Result(intent="trip", spoken="Maps didn't respond. Try again.", full_text="")
         if not speculative and "destination" in args:
             self.trips.remember(args["destination"], res)
+            self._last_geo_intent = tool_name
+            self._last_geo_mode = args.get("mode")
         summary = self.trips.spoken(res.summary)
         if "destination" in args and self.trips.label and re.match(r"^-?\d+\.\d+,", args["destination"]):
             summary = summary.replace(args["destination"], self.trips.label)
@@ -288,7 +275,7 @@ class Tier0Router:
         if ctx.pending_confirmation:
             return None
         t0 = time.perf_counter()
-        norm = _normalize(ctx.transcript)
+        norm = normalize_text(ctx.transcript)
         if not norm:
             return None
 
@@ -297,6 +284,8 @@ class Tier0Router:
             result = self._handle_timers(norm, speculative=ctx.speculative)
         if result is None:
             result = self._handle_alarms_and_mode(norm, speculative=ctx.speculative)
+        if result is None:
+            result = self._handle_controls(norm)
         if result is None:
             result = await self._handle_quick_geo(norm, speculative=ctx.speculative)
 

@@ -53,4 +53,6 @@ data class VoiceUiState(
     val metrics: LatencySnapshot = LatencySnapshot(),
     val outboxCount: Int = 0,
     val pairingConfigured: Boolean = false,
+    /** Brief one-shot status after reconnect, e.g. queued prompts started running. */
+    val connectionNotice: String = "",
 )

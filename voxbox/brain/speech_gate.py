@@ -7,6 +7,12 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from voxbox.brain.style import (
+    StylePrefs,
+    detect_modifier,
+    remove_question_repetition,
+    shape_spoken,
+)
 from voxbox.protocol.bus import DashBus
 from voxbox.protocol.frames import CardFrame
 
@@ -112,23 +118,53 @@ def _split_sentences(text: str) -> list[str]:
     return parts or [text]
 
 
-def gateForSpeech(
-    text: str,
-    *,
-    max_sentences: int = 3,
-    dash_bus: DashBus | None = None,
-    card_title: str = "Details",
-    card_kind: str = "response",
-    card_payload: dict[str, Any] | None = None,
-    actions: list[dict[str, Any]] | None = None,
-    force_card: bool = False,
-) -> SpeechGateResult:
-    """Gate raw LLM/tool text into 1-3 plain spoken sentences and push rich details to DashBus."""
+def gateForSpeech(text: str, **options: Any) -> SpeechGateResult:
+    """Gate raw LLM/tool text into 1-3 plain spoken sentences and push rich details to DashBus.
+
+    Spoken output gets the default British assistant personality unless ``mode`` (or a
+    modifier phrase in ``modifier``/``user_text``) asks for a different presentation.
+    Accepts the same keyword options as ever; unknown keywords raise ``TypeError``.
+    """
+    max_sentences: int = options.pop("max_sentences", 3)
+    dash_bus: DashBus | None = options.pop("dash_bus", None)
+    card_title: str = options.pop("card_title", "Details")
+    card_kind: str = options.pop("card_kind", "response")
+    card_payload: dict[str, Any] | None = options.pop("card_payload", None)
+    actions: list[dict[str, Any]] | None = options.pop("actions", None)
+    force_card: bool = options.pop("force_card", False)
+    mode: str | None = options.pop("mode", None)
+    modifier: str | None = options.pop("modifier", None)
+    user_text: str | None = options.pop("user_text", None)
+    evidence: Any = options.pop("evidence", None)
+    prefs: StylePrefs | None = options.pop("prefs", None)
+    apply_style: bool = options.pop("apply_style", True)
+    if options:
+        unexpected = ", ".join(sorted(options))
+        raise TypeError(f"gateForSpeech() got unexpected keyword argument(s): {unexpected}")
     safe_full, redacted_count = redact_secrets(_THINK_BLOCK_RE.sub("", text).strip())
     plain = strip_for_speech(safe_full)
-    sentences = _split_sentences(plain)
+    original_sentences = _split_sentences(plain)
     cap = max(1, min(max_sentences, 3))
-    truncated = len(sentences) > cap
+
+    effective_mode = mode
+    if effective_mode is None:
+        found = detect_modifier(modifier or user_text or "")
+        if found is not None:
+            effective_mode = found.mode
+        elif prefs is not None:
+            effective_mode = prefs.default_mode()
+    if effective_mode in {"explain", "numbers", "slow"}:
+        cap = max(cap, 8)
+    if apply_style:
+        shaped = shape_spoken(
+            remove_question_repetition(plain, user_text),
+            mode=effective_mode or "default",
+            evidence=evidence,
+        )
+    else:
+        shaped = plain
+    sentences = _split_sentences(shaped)
+    truncated = len(original_sentences) > cap or len(sentences) < len(original_sentences)
     spoken = " ".join(sentences[:cap]).strip()
 
     had_rich_markup = bool(

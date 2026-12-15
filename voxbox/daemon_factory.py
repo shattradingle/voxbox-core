@@ -89,8 +89,12 @@ class RealSpeechGateAdapter:
     def __init__(self, max_sentences: int = 3) -> None:
         self._max_sentences = max_sentences
 
-    def gate(self, text: str) -> tuple[str, list[dict[str, Any]]]:
-        res = gate_for_speech(text, max_sentences=self._max_sentences)
+    def gate(
+        self, text: str, *, user_text: str | None = None
+    ) -> tuple[str, list[dict[str, Any]]]:
+        res = gate_for_speech(
+            text, max_sentences=self._max_sentences, user_text=user_text
+        )
         cards = [_card_to_dict(res.card)] if res.card is not None else []
         return res.spoken, cards
 

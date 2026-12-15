@@ -28,6 +28,8 @@ open class AudioEngine(
     context: Context,
     private val routeChecker: () -> String = { AudioRoute.current(context.applicationContext ?: context) },
     focusBackend: AudioFocusController.FocusBackend? = null,
+    /** Reports a privacy flush; `wasPlaying` is captured before the AudioTrack is flushed. */
+    private val onPlaybackSuppressed: (reason: String, wasPlaying: Boolean) -> Unit = { _, _ -> },
 ) {
 
     interface MicListener {
@@ -46,7 +48,12 @@ open class AudioEngine(
 
     private val focusController = AudioFocusController(
         backend = focusBackend ?: AudioFocusController.AndroidFocusBackend(audioManager),
-        onFocusLost = { flushPlayback() },
+        onFocusLost = {
+            // Capture play state before the flush resets the drain tracker.
+            val wasPlaying = isActivelyPlaying()
+            flushPlayback()
+            runCatching { onPlaybackSuppressed("Audio focus lost", wasPlaying) }
+        },
     )
     private val drainTracker = PlaybackDrainTracker()
 

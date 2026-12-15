@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from voxbox.brain import language
 from voxbox.brain.tier0 import Tier0Router, _HOW_FAR_RE
 from voxbox.brain.tier1 import Tier1Client
 from voxbox.brain.tier2 import Tier2Agent
@@ -80,8 +81,14 @@ class BrainRouter:
 
     def classify(self, ctx: BrainContext) -> RouteDecision:
         text = ctx.transcript.strip()
-        if not ctx.pending_confirmation and (_TIER0_QUICK_RE.match(text) or _HOW_FAR_RE.match(text)):
-            return RouteDecision(tier=0, reason="deterministic_intent", sticky=False)
+        if not ctx.pending_confirmation:
+            rec = language.recognize(text)
+            if (
+                rec.kind in {"how_far", "nearest", "route", "transit", "control", "correction"}
+                or _TIER0_QUICK_RE.match(text)
+                or _HOW_FAR_RE.match(text)
+            ):
+                return RouteDecision(tier=0, reason="deterministic_intent", sticky=False)
 
         words = text.split()
         if _DEEP_VERB_RE.search(text) or _COMPOUND_RE.search(text) or len(words) >= self.deep_word_threshold:

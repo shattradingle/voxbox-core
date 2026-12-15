@@ -1,18 +1,113 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 import sqlite3
 import uuid
 
+from voxbox.brain.organizer_rows import snoozed_row
 from voxbox.brain.spoken_time import (
     format_clock,
+    format_when_with_date,
     parse_clock_time,
     parse_duration_seconds,
     parse_spoken_number,
     resolve_when,
 )
 from voxbox.mcp.builtin.timers import format_duration_words as format_duration
+
+_WEEKDAY_NAMES = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+_DAY_RULE_RE = re.compile(
+    r"^(?P<base>days?|weekdays?|monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+    r"\s*(?:at\s+(?P<clock>.+))?$",
+    re.IGNORECASE,
+)
+_INTERVAL_RULE_RE = re.compile(
+    r"^(?P<num>.+?)?\s*(?P<unit>minutes?|mins?|hours?|hrs?|days?)$",
+    re.IGNORECASE,
+)
+
+
+def parse_recurrence(expr: str, now_dt: dt.datetime) -> tuple[dict, dt.datetime] | None:
+    """Parse 'every day at 7', 'every weekday at 8', 'every monday at 7:30',
+    'every hour' or 'every 30 minutes' into (rule, first_due)."""
+    s = expr.strip().lower()
+    m = re.fullmatch(r"(?:every|each)\s+(.+)", s)
+    if m is None:
+        m = re.fullmatch(r"daily(?:\s+at\s+(.+))?", s)
+        if m is None:
+            return None
+        rest = f"day at {m.group(1)}" if m.group(1) else "day"
+    else:
+        rest = m.group(1).strip()
+
+    if dm := _DAY_RULE_RE.fullmatch(rest):
+        base = dm.group("base").lower()
+        hour, minute = 9, 0
+        if dm.group("clock"):
+            clk = parse_clock_time(dm.group("clock"))
+            if clk is None:
+                return None
+            hour, minute = clk[0], clk[1]
+        if base in {"day", "days"}:
+            rule: dict = {"type": "daily", "hour": hour, "minute": minute}
+        elif base in {"weekday", "weekdays"}:
+            rule = {"type": "weekday", "hour": hour, "minute": minute}
+        else:
+            rule = {
+                "type": "weekly", "weekday": _WEEKDAY_NAMES[base],
+                "hour": hour, "minute": minute,
+            }
+        first = next_occurrence(rule, now_dt)
+        return rule, first
+
+    if im := _INTERVAL_RULE_RE.fullmatch(rest):
+        raw_num = (im.group("num") or "1").strip()
+        num = parse_spoken_number(raw_num)
+        unit = im.group("unit").lower()
+        if num is None or num <= 0:
+            return None
+        mult = 60 if unit.startswith("min") else 3600 if unit.startswith("h") else 86400
+        rule = {"type": "interval", "seconds": int(round(num * mult))}
+        first = next_occurrence(rule, now_dt, anchor_ts=float(now_dt.timestamp()))
+        return rule, first
+    return None
+
+
+def next_occurrence(
+    rule: dict, after_dt: dt.datetime, anchor_ts: float | None = None
+) -> dt.datetime:
+    """Next occurrence strictly after after_dt."""
+    tz = after_dt.tzinfo
+    if rule.get("type") == "interval":
+        secs = max(1, int(rule.get("seconds") or 60))
+        anchor = float(anchor_ts) if anchor_ts is not None else float(after_dt.timestamp())
+        after_ts = float(after_dt.timestamp())
+        if after_ts < anchor:
+            return dt.datetime.fromtimestamp(anchor, tz=tz)
+        steps = int((after_ts - anchor) // secs) + 1
+        return dt.datetime.fromtimestamp(anchor + steps * secs, tz=tz)
+    hour = int(rule.get("hour", 9))
+    minute = int(rule.get("minute", 0))
+    kind = rule.get("type")
+    for offset in range(0, 9):
+        day = after_dt.date() + dt.timedelta(days=offset)
+        if kind == "weekday" and day.weekday() >= 5:
+            continue
+        if kind == "weekly" and day.weekday() != int(rule.get("weekday", 0)):
+            continue
+        cand = dt.datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz)
+        if cand > after_dt:
+            return cand
+    return after_dt + dt.timedelta(days=1)
+
+
+def recurrence_text(rule: dict | None) -> str | None:
+    return json.dumps(rule, sort_keys=True) if rule else None
 
 # Timer, alarm, snooze, reminder, brief, note, undo/forget/correction patterns
 _TIMER_SET_RE = re.compile(
@@ -117,13 +212,21 @@ class Schedules:
         if m := _ALARM_SET_RE.match(norm):
             when_str = m.group("when").strip()
             label = (m.group("label") or "alarm").strip()
+            rule: dict | None = None
             when_dt = resolve_when(when_str, self._now_dt())
             if when_dt is None:
+                parsed = parse_recurrence(when_str, self._now_dt())
+                if parsed:
+                    rule, when_dt = parsed
+            if when_dt is None:
                 return None
-            return self._create_alarm(when_dt, label)
+            return self._create_alarm(when_dt, label, rule)
         return None
 
-    def _create_alarm(self, when_dt: dt.datetime, label: str) -> str:
+    def _create_alarm(
+        self, when_dt: dt.datetime, label: str, rule: dict | None = None
+    ) -> str:
+        now_dt = self._now_dt()
         now_ts = self._now_ts()
         aid = f"alm-{uuid.uuid4().hex[:8]}"
         time_str = format_clock(when_dt)
@@ -132,13 +235,16 @@ class Schedules:
             "due_at": float(when_dt.timestamp()), "duration_seconds": None, "time_str": time_str,
             "status": "active", "fire_seq": 1, "delivered_seq": 0,
             "delivered_at": None, "snooze_count": 0, "created_at": now_ts, "updated_at": now_ts,
+            "recurrence": recurrence_text(rule),
+            "recurrence_anchor": float(when_dt.timestamp()) if rule else None,
         }
         with self._conn:
             self._upsert_schedule(row)
             self._record_undo("create_alarm", f"alarm for {time_str}", [
                 {"table": "schedules", "id": aid, "prev": None, "new": row},
             ])
-        return f"Alarm set for {time_str} ({row['label']})." if row["label"] != "alarm" else f"Alarm set for {time_str}."
+        when_str = format_when_with_date(when_dt, now_dt)
+        return f"Alarm set for {when_str} ({row['label']})." if row["label"] != "alarm" else f"Alarm set for {when_str}."
 
     def _list_alarms(self) -> str:
         rows = self._conn.execute(
@@ -182,14 +288,7 @@ class Schedules:
         if row is None:
             return "Nothing to snooze right now."
         prev = dict(row)
-        updated = dict(prev)
-        updated.update({
-            "due_at": now_ts + secs,
-            "status": "active",
-            "fire_seq": int(prev["fire_seq"]) + 1,
-            "snooze_count": int(prev["snooze_count"]) + 1,
-            "updated_at": now_ts,
-        })
+        updated = snoozed_row(row, now_ts, secs)
         with self._conn:
             self._upsert_schedule(updated)
             self._record_undo("snooze", f"snooze {prev['kind']}", [

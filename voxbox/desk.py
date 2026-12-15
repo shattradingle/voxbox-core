@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
-import time
 from pathlib import Path
 
+from voxbox.brain.inbox import InboxEngine
 from voxbox.brain.jobs import Jobs, ReviewWorker
 from voxbox.brain.organizer import Organizer
-from voxbox.brain.speech_gate import redact_secrets
+from voxbox.brain.threads import Threads
+from voxbox.brain.world import WorldModel
+from voxbox.desk_controls import DeskControls
+from voxbox.desk_context import DeskContext
+from voxbox.desk_delivery import DeskDelivery
+from voxbox.desk_watch import DeskWatch
+from voxbox.diagnostics import DiagnosticsStore
 
 
-class VoiceDesk:
+class VoiceDesk(DeskControls, DeskContext, DeskDelivery, DeskWatch):
     def __init__(self, path: Path, gateway, router):
         self.gateway = gateway
         self.trips = router.tier0.trips
@@ -22,10 +29,28 @@ class VoiceDesk:
         (path / "organizer.db").chmod(0o600)
         root = os.environ.get("VOXBOX_PROJECT_ROOT")
         self.jobs = Jobs(path / "jobs.db", ReviewWorker(Path(root) if root else None))
+        self.inbox = InboxEngine(path / "inbox.db")
+        self.diagnostics = DiagnosticsStore(path / "diagnostics.db")
+        self.threads = Threads(path / "threads.db")
+        if self.threads.get("current") is None:
+            self.threads.create("Conversation", kind="ask", thread_id="current")
+        for name in ("inbox.db", "diagnostics.db", "threads.db"):
+            with contextlib.suppress(OSError):
+                (path / name).chmod(0o600)
+        self._world = WorldModel(
+            {
+                "time": self._time_provider,
+                "location": self._location_provider,
+                "work": self._work_provider,
+                "personal": self._personal_provider,
+            }
+        )
         self.session = None
         self.location_enabled = False
         self.sent = {}
         self.alerts = {}
+        self._inbox_ids: dict[str, str] = {}
+        self._schedule_rev = -1
         self.watch_task = None
         self.delivery = asyncio.create_task(self._deliver())
 
@@ -35,42 +60,10 @@ class VoiceDesk:
             if command in {"save and run that prompt", "run this dictation", "send this to the worker"}:
                 return self._run_draft(draft, request)
             return self.organizer.handle(text)
-        if command in {"send the result to my desktop", "save result to desktop", "send it to my desktop"}:
-            return self._desktop()
-        if command in ("tell me when to leave", "remind me when to leave", "set a leave reminder"):
-            when = self.trips.reminder()
-            if not when:
-                return "I need a confirmed future leave time first."
-            self.trips.leave_at = None
-            return self.organizer.handle(when)
-        if command == "stop talking":
-            return ""
+        local_reply = self._local_control(text, command)
+        if local_reply is not None:
+            return local_reply
         return self.jobs.handle(text, request) or self.organizer.handle(text)
-
-    def _run_draft(self, draft, request):
-        if not draft:
-            return "The draft is empty."
-        if len(draft) > 6000:
-            return "That draft is too long. Save it or split it before running."
-        reply = self.jobs.handle("prompt: " + draft, request)
-        self.organizer.handle("save dictation")
-        return reply
-
-    def _desktop(self):
-        result = self.jobs.latest()
-        if result is None:
-            return "No finished result yet."
-        number, text = result
-        folder = Path(os.getenv("VOXBOX_DESKTOP", Path.home() / "Desktop"))
-        try:
-            folder.mkdir(mode=0o700, exist_ok=True)
-            path = folder / f"Voice job {number} {time.time_ns()}.md"
-            with path.open("x", encoding="utf-8") as f:
-                path.chmod(0o600)
-                f.write(text + "\n")
-        except OSError:
-            return "I couldn't save the result on your desktop."
-        return f"Saved job {number} to your desktop."
 
     def disconnect(self):
         self.session = None
@@ -83,6 +76,7 @@ class VoiceDesk:
     async def opened(self, sid, data):
         if data.get("results") is True:
             self.session = sid
+            self._schedule_rev = -1
 
     async def control(self, sid, data):
         if sid != self.session:
@@ -97,83 +91,6 @@ class VoiceDesk:
             event = str(data.get("event_id", ""))
             self._acknowledge(event)
 
-    def _acknowledge(self, event):
-        if event not in self.sent:
-            return
-        if event.startswith("job:"):
-            self.jobs.delivered(int(event.split(":")[1]))
-        elif event in self.alerts:
-            self.alerts.pop(event)
-        else:
-            self.organizer.mark_delivered(event)
-        self.sent.pop(event, None)
-
-    async def request_location(self):
-        if not self.session or not self.location_enabled:
-            return False
-        return await self.gateway.send_json(self.session, {"type": "location_request"})
-
-    async def _watch(self, host):
-        while self.session and self.trips.watch:
-            if time.monotonic() > self.trips.expiry:
-                self.trips.clear()
-                break
-            dest = self.trips.watch
-            try:
-                origin = await self.trips.origin(refresh=True)
-                fix = self.trips.fix
-                if origin and fix and fix[2] <= 75 and host.has_tool("route"):
-                    async with asyncio.timeout(7):
-                        result = await host.call_tool(
-                            "route", {"destination": dest, "origin": origin, "mode": "walk"}
-                        )
-                    distance = result.state.get("distance_m")
-                    if (
-                        result.ok
-                        and distance is not None
-                        and self.trips.watch == dest
-                        and (message := self.trips.check(distance, fix[1]))
-                    ):
-                        self.alerts[f"trip:{time.time_ns()}"] = message
-            except (TimeoutError, OSError, ValueError, RuntimeError):
-                self.trips.near = False
-            await asyncio.sleep(20)
-
-    def start_watch(self, host):
-        if (
-            self.trips.watch
-            and self.location_enabled
-            and (not self.watch_task or self.watch_task.done())
-        ):
-            self.watch_task = asyncio.create_task(self._watch(host))
-
-    async def _deliver(self):
-        while True:
-            await asyncio.sleep(0.5)
-            if not self.session:
-                continue
-            events = [(f"job:{n}", status, result) for n, status, result in self.jobs.pending()]
-            events.extend((eid, eid.split(":")[0], msg) for eid, msg in self.organizer.due())
-            events.extend((eid, "trip", msg) for eid, msg in self.alerts.items())
-            for eid, status, text in events:
-                if not self.session or time.monotonic() < self.sent.get(eid, 0):
-                    continue
-                self.sent[eid] = time.monotonic() + 10
-                title = (
-                    "Job " + eid.split(":")[1] if eid.startswith("job:") else status.capitalize()
-                )
-                await self.gateway.send_json(
-                    self.session,
-                    {
-                        "type": "job_result",
-                        "event_id": eid,
-                        "job_id": eid,
-                        "title": title,
-                        "status": status,
-                        "text": redact_secrets(text)[0],
-                    },
-                )
-
     async def close(self):
         self.disconnect()
         self.delivery.cancel()
@@ -182,3 +99,6 @@ class VoiceDesk:
         )
         await self.jobs.close()
         self.organizer.close()
+        self.inbox.close()
+        self.threads.close()
+        self.diagnostics.close()

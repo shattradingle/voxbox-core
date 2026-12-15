@@ -18,6 +18,9 @@ object AudioRoute {
     const val HEADPHONES = "headphones"
     const val SPEAKER = "speaker"
 
+    /** Broadcast action the service can send itself to drop private playback (screen lock/call/tests). */
+    const val ACTION_PRIVATE_REPLY_INTERRUPT = "dev.voxbox.client.action.PRIVATE_REPLY_INTERRUPT"
+
     private const val TYPE_BLE_HEADSET = 26
     private const val TYPE_BLE_SPEAKER = 27
     private const val TYPE_BLE_BROADCAST = 30
