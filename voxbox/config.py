@@ -88,6 +88,17 @@ class MemorySettings(BaseModel):
     vec_timeout_s: float = 30.0
 
 
+class VocabularySettings(BaseModel):
+    enabled: bool = True
+    db_path: Path | None = None
+    code_root: Path | None = None
+    note_dirs: list[Path] = Field(default_factory=list)
+    places: list[str] = Field(default_factory=list)
+    people: dict[str, str] = Field(default_factory=dict)
+    abbreviations: dict[str, str] = Field(default_factory=dict)
+    confidence_threshold: int = 3
+
+
 class MCPServerConfig(BaseModel):
     name: str
     transport: Literal["stdio", "http", "sse"]
@@ -120,6 +131,7 @@ class VoxboxSettings(BaseSettings):
     tts: TTSSettings = Field(default_factory=TTSSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
+    vocabulary: VocabularySettings = Field(default_factory=VocabularySettings)
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     models: dict[str, ModelSpec] = Field(default_factory=default_models)
 
@@ -260,6 +272,7 @@ __all__ = [
     "ProviderEndpoint",
     "STTSettings",
     "TTSSettings",
+    "VocabularySettings",
     "VoxboxSettings",
     "crc32c_bytes",
     "crc32c_file",

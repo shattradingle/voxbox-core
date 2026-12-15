@@ -108,6 +108,7 @@ class DeskControls:
             return "The draft is empty."
         if len(draft) > 6000:
             return "That draft is too long. Save it or split it before running."
+        self._save_draft_brief(draft)
         reply = self.jobs.handle("prompt: " + draft, request)
         self.organizer.handle("save dictation")
         return reply

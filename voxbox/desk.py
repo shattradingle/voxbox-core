@@ -7,20 +7,24 @@ import contextlib
 import os
 from pathlib import Path
 
+from voxbox.brain.brief_store import BriefStore
 from voxbox.brain.inbox import InboxEngine
 from voxbox.brain.jobs import Jobs, ReviewWorker
 from voxbox.brain.organizer import Organizer
 from voxbox.brain.threads import Threads
+from voxbox.brain.vocabulary import Vocabulary
 from voxbox.brain.world import WorldModel
+from voxbox.desk_brief import DeskBrief
 from voxbox.desk_controls import DeskControls
 from voxbox.desk_context import DeskContext
 from voxbox.desk_delivery import DeskDelivery
+from voxbox.desk_vocabulary import DeskVocabulary
 from voxbox.desk_watch import DeskWatch
 from voxbox.diagnostics import DiagnosticsStore
 
 
-class VoiceDesk(DeskControls, DeskContext, DeskDelivery, DeskWatch):
-    def __init__(self, path: Path, gateway, router):
+class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelivery, DeskWatch):
+    def __init__(self, path: Path, gateway, router, vocabulary=None):
         self.gateway = gateway
         self.trips = router.tier0.trips
         self.trips.request = self.request_location
@@ -32,9 +36,12 @@ class VoiceDesk(DeskControls, DeskContext, DeskDelivery, DeskWatch):
         self.inbox = InboxEngine(path / "inbox.db")
         self.diagnostics = DiagnosticsStore(path / "diagnostics.db")
         self.threads = Threads(path / "threads.db")
+        self.briefs = BriefStore(path / "briefs.db")
+        self._owns_vocabulary = vocabulary is None
+        self.vocabulary = vocabulary if vocabulary is not None else Vocabulary(path / "vocabulary.db")
         if self.threads.get("current") is None:
             self.threads.create("Conversation", kind="ask", thread_id="current")
-        for name in ("inbox.db", "diagnostics.db", "threads.db"):
+        for name in ("inbox.db", "diagnostics.db", "threads.db", "briefs.db", "vocabulary.db"):
             with contextlib.suppress(OSError):
                 (path / name).chmod(0o600)
         self._world = WorldModel(
@@ -59,10 +66,21 @@ class VoiceDesk(DeskControls, DeskContext, DeskDelivery, DeskWatch):
         if (draft := self.organizer.current_draft()) is not None:
             if command in {"save and run that prompt", "run this dictation", "send this to the worker"}:
                 return self._run_draft(draft, request)
-            return self.organizer.handle(text)
+            if (brief_reply := self._brief_command(text, command, draft=draft)) is not None:
+                return brief_reply
+            if (vocab_reply := self._vocab_control(text, command)) is not None:
+                return vocab_reply
+            reply = self.organizer.handle(text)
+            if reply and reply.startswith("Saved dictation") and draft.strip():
+                self._save_draft_brief(draft)
+            return reply
         local_reply = self._local_control(text, command)
         if local_reply is not None:
             return local_reply
+        if (vocab_reply := self._vocab_control(text, command)) is not None:
+            return vocab_reply
+        if (brief_reply := self._brief_command(text, command, draft=None)) is not None:
+            return brief_reply
         return self.jobs.handle(text, request) or self.organizer.handle(text)
 
     def disconnect(self):
@@ -101,4 +119,7 @@ class VoiceDesk(DeskControls, DeskContext, DeskDelivery, DeskWatch):
         self.organizer.close()
         self.inbox.close()
         self.threads.close()
+        self.briefs.close()
+        if self._owns_vocabulary:
+            self.vocabulary.close()
         self.diagnostics.close()

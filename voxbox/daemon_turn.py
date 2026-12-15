@@ -9,6 +9,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from voxbox.brain.speech_gate import redact_secrets
+from voxbox.brain.vocabulary_live import correct_transcript
 from voxbox.brain.stream_client import EmptyStreamError, ProviderUnavailableError
 from voxbox.daemon_adapters import RealSTTAdapter
 from voxbox.daemon_turn_context import (
@@ -170,10 +171,14 @@ async def _transcribe_and_dispatch(
     stt_ms = (time.perf_counter() - t_stt) * 1000.0
     if not final_text:
         return
-    echo = daemon.components.echo_gate.is_echo(final_text, daemon._last_spoken, daemon._playback_active)
-    if bool(getattr(echo, "drop", False)):
-        return
-    await start_text_turn(daemon, session_id, final_text, vad_ms=vad_ms, stt_ms=stt_ms)
+    corrected = correct_transcript(getattr(daemon, "vocabulary", None), final_text)
+    for candidate in dict.fromkeys((final_text, corrected)):
+        echo = daemon.components.echo_gate.is_echo(
+            candidate, daemon._last_spoken, daemon._playback_active
+        )
+        if bool(getattr(echo, "drop", False)):
+            return
+    await start_text_turn(daemon, session_id, corrected, vad_ms=vad_ms, stt_ms=stt_ms)
 
 
 async def start_text_turn(

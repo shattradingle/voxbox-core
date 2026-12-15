@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from httpx import HTTPError
 
 from voxbox import daemon_turn
+from voxbox.brain.vocabulary_live import close_vocabulary, open_vocabulary
 from voxbox.desk import VoiceDesk
 from voxbox.config import VoxboxSettings, load_settings
 from voxbox.daemon_factory import (
@@ -149,6 +150,7 @@ class VoxboxDaemon:
         self._outbox_task = None
         self.desk = None
         self.data_dir = None
+        self.vocabulary = self._vocabulary_settings = None
         self._audio_buffers: dict[str, bytearray] = {}
         self._speech_started: dict[str, bool] = {}
         self._silence_ms: dict[str, float] = {}
@@ -196,7 +198,7 @@ class VoxboxDaemon:
             dash_bus=dash_bus,
         )
 
-        daemon.data_dir = resolved.data_dir
+        daemon.data_dir, daemon._vocabulary_settings = resolved.data_dir, resolved
         return daemon
 
     def create_app(self) -> FastAPI:
@@ -222,7 +224,10 @@ class VoxboxDaemon:
 
     async def start(self) -> None:
         if self.data_dir and isinstance(self.components.brain, RealBrainRouterAdapter):
-            self.desk = VoiceDesk(self.data_dir, self.gateway, self.components.brain.router)
+            self.vocabulary = open_vocabulary(self._vocabulary_settings)
+            self.desk = VoiceDesk(
+                self.data_dir, self.gateway, self.components.brain.router, self.vocabulary
+            )
             self.gateway.handlers.on_session_open = self.desk.opened
             self.gateway.handlers.on_control = self.desk.control
         if self.components.mcp_host is not None:
@@ -249,6 +254,7 @@ class VoxboxDaemon:
         if self.desk:
             await self.desk.close()
             self.desk = None
+        self.vocabulary = close_vocabulary(self.vocabulary)
         if self.components.livekit is not None and self.components.livekit.running:
             await self.components.livekit.stop()
         for aid, fut in list(self._pending_approvals.items()):
