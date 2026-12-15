@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
  */
 class PrivacyWatchers(
     private val context: Context,
+    private val onCallActive: (Boolean) -> Unit = {},
     private val onInterrupt: (reason: String) -> Unit,
 ) {
     private var receiver: BroadcastReceiver? = null
@@ -56,18 +57,28 @@ class PrivacyWatchers(
             @Suppress("DEPRECATION")
             val listener = object : PhoneStateListener() {
                 override fun onCallStateChanged(state: Int, phoneNumber: String?) {
-                    if (state == TelephonyManager.CALL_STATE_RINGING ||
-                        state == TelephonyManager.CALL_STATE_OFFHOOK
-                    ) {
-                        onInterrupt("incoming call")
-                    }
+                    handleCallState(state)
                 }
             }
             @Suppress("DEPRECATION")
             tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
             telephony = tm
             phoneListener = listener
+            val initialActive = runCatching {
+                @Suppress("DEPRECATION")
+                val state = tm.callState
+                state == TelephonyManager.CALL_STATE_RINGING ||
+                    state == TelephonyManager.CALL_STATE_OFFHOOK
+            }.getOrNull()
+            if (initialActive != null) onCallActive(initialActive)
         }
+    }
+
+    internal fun handleCallState(state: Int) {
+        val active = state == TelephonyManager.CALL_STATE_RINGING ||
+            state == TelephonyManager.CALL_STATE_OFFHOOK
+        onCallActive(active)
+        if (active) onInterrupt("incoming call")
     }
 
     fun stop() {

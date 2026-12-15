@@ -48,7 +48,7 @@ class PrivacyPlaybackTest {
         okHttp: OkHttpClient,
     ) : VoxboxWsClient(cfg, listener, okHttp) {
         override val isOpen: Boolean = true
-        override fun connect(route: String) = Unit
+        override fun connect(route: String, inCall: Boolean) = Unit
         override fun sendRawJson(raw: String): Boolean = true
         override fun close(immediate: Boolean) = Unit
 

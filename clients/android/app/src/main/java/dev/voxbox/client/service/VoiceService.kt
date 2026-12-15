@@ -119,6 +119,7 @@ class VoiceService : Service() {
     @Volatile private var sessionActive: Boolean = false
     @Volatile private var stopping: Boolean = false
     @Volatile private var playAllowed: Boolean = false
+    @Volatile private var callActive: Boolean = false
     @Volatile private var activeTurnId: String? = null
     @Volatile private var currentTurnSpokenText: String = ""
     @Volatile private var suppressedTurnSeq: Long = 0L
@@ -696,7 +697,20 @@ class VoiceService : Service() {
 
     private fun startPrivacyWatchers() {
         if (privacyWatchers != null) return
-        privacyWatchers = PrivacyWatchers(this) { reason -> onPrivacyInterrupt(reason) }.apply { start() }
+        privacyWatchers = PrivacyWatchers(
+            this,
+            onCallActive = { active -> onCallStateChanged(active) },
+            onInterrupt = { reason -> onPrivacyInterrupt(reason) },
+        ).apply { start() }
+    }
+
+    private fun onCallStateChanged(active: Boolean) {
+        if (callActive == active) return
+        callActive = active
+        activeWsClient()?.sendJson(JSONObject().apply {
+            put("type", "call")
+            put("active", active)
+        })
     }
 
     /**
@@ -903,7 +917,7 @@ class VoiceService : Service() {
         val client = wsFactoryOverrideForTest?.invoke(cfg, listener, okHttp)
             ?: VoxboxWsClient(cfg, listener, okHttp)
         wsClient = client
-        client.connect(route = _uiState.value.route)
+        client.connect(route = _uiState.value.route, inCall = callActive)
     }
 
     private fun scheduleReconnectLocked() {

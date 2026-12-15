@@ -33,7 +33,7 @@ open class VoxboxWsClient(
     open val isOpen: Boolean
         get() = synchronized(lock) { open && !closedByCaller && activeSocket != null }
 
-    open fun connect(route: String = "headphones") {
+    open fun connect(route: String = "headphones", inCall: Boolean = false) {
         val req = Request.Builder().url(config.wsUrl).build()
         val wsListener = object : WebSocketListener() {
             private fun isCurrent(webSocket: WebSocket): Boolean =
@@ -50,9 +50,11 @@ open class VoxboxWsClient(
                 val hello = JSONObject().apply {
                     put("type", "hello")
                     put("client", "voxbox-android")
-                    put("version", "0.2.0")
+                    put("version", "0.3.0")
                     put("results", true)
                     put("route", route)
+                    put("in_call", inCall)
+                    put("call_active", inCall)
                     if (config.token.isNotBlank()) put("token", config.token)
                 }
                 webSocket.send(hello.toString())

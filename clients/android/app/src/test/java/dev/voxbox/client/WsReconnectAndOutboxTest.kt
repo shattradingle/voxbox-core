@@ -53,7 +53,7 @@ class WsReconnectAndOutboxTest {
         override val isOpen: Boolean
             get() = openState
 
-        override fun connect(route: String) {
+        override fun connect(route: String, inCall: Boolean) {
             connectCalls += 1
         }
 

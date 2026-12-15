@@ -38,7 +38,7 @@ class LocationAndSilentResultsTest {
         override val isOpen: Boolean
             get() = openState
 
-        override fun connect(route: String) = Unit
+        override fun connect(route: String, inCall: Boolean) = Unit
 
         override fun sendRawJson(raw: String): Boolean {
             if (!openState) return false
