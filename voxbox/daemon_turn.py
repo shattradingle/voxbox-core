@@ -39,6 +39,7 @@ from voxbox.daemon_playback import (
     _trim_lead_in,
     broadcast_audio,
     broadcast_control,
+    publish_card as publish_card,
     trigger_barge_in,
 )
 from voxbox.daemon_playback import cleanup_session as cleanup_session
