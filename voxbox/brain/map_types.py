@@ -51,8 +51,19 @@ class MeetupContext:
     as_of: str | None = None
 
 
+def _parse_spare(text: str) -> int | None:
+    match = _SPARE_RE.search(text)
+    if match is None:
+        return None
+    raw = match.group(1).lower()
+    if raw.isdigit():
+        return max(0, min(60, int(raw)))
+    return _WORD_NUM.get(raw)
+
+
 __all__ = [
     "MeetupContext",
+    "_parse_spare",
     "_BACKUP_RE",
     "_DISRUPTION_RE",
     "_FOOD_CUE_RE",

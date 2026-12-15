@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import time
 from collections.abc import Callable
+from dataclasses import asdict
 from typing import Any
 
 from voxbox.brain.map_types import (
@@ -15,7 +16,7 @@ from voxbox.brain.map_types import (
     _MODE_PATTERNS,
     _NEAREST_RE,
     _SPARE_RE,
-    _WORD_NUM,
+    _parse_spare,
     MeetupContext,
 )
 from voxbox.brain.tier0_result import Tier0Result
@@ -44,16 +45,6 @@ async def _call_tool(host: Any, timeout_s: float, tool: str, args: dict[str, Any
         "summary": str(getattr(res, "summary", "") or ""),
         "card": getattr(res, "card", None),
     }
-
-
-def _parse_spare(text: str) -> int | None:
-    match = _SPARE_RE.search(text)
-    if match is None:
-        return None
-    raw = match.group(1).lower()
-    if raw.isdigit():
-        return max(0, min(60, int(raw)))
-    return _WORD_NUM.get(raw)
 
 
 def _hours_note(spot: str, hours_state: dict[str, Any]) -> str:
@@ -173,6 +164,34 @@ class MapAssistant:
         self.dash_bus = dash_bus
         self.timeout_s = timeout_s
         self.plan: dict[str, Any] | None = None
+
+    def snapshot(self) -> dict[str, Any] | None:
+        """Serialize the active map plan for reconnect/restart continuity."""
+        if self.plan is None:
+            return None
+        plan = dict(self.plan)
+        meetup = plan.get("meetup")
+        if isinstance(meetup, MeetupContext):
+            plan["meetup"] = asdict(meetup)
+        return plan
+
+    def restore(self, data: Any) -> bool:
+        """Restore a saved map plan; malformed state is ignored."""
+        if not isinstance(data, dict):
+            return False
+        plan = dict(data)
+        meetup = plan.get("meetup")
+        if isinstance(meetup, dict):
+            try:
+                plan["meetup"] = MeetupContext(**meetup)
+            except TypeError:
+                return False
+        elif not isinstance(meetup, MeetupContext):
+            return False
+        if not isinstance(plan.get("spot"), str) or not isinstance(plan.get("mode"), str):
+            return False
+        self.plan = plan
+        return True
 
     def _mode_cue(self, text: str) -> tuple[str, str] | None:
         if self.plan is None:

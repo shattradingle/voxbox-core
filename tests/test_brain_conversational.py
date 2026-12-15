@@ -403,3 +403,36 @@ async def test_map_plan_clarifies_missing_context_and_missing_data() -> None:
     assert no_backup is not None and "backup spot" in no_backup.spoken.lower()
     assert "Which place" in no_backup.spoken
     assert "don't have cost data" in started.spoken
+
+
+@pytest.mark.asyncio
+async def test_map_plan_snapshot_restores_after_restart(tmp_path) -> None:
+    meetup = _meetup()
+    first_host = MapGeoHost()
+    router = Tier0Router(mcp_host=first_host, meetup_provider=lambda: meetup)
+    started = await router.try_handle(BrainContext(transcript="can I grab food before meeting them?"))
+    assert started is not None and "Pinned Cafe" in started.spoken
+    saved = router.reply_snapshot()
+    assert saved["map_plan"] is not None
+    assert saved["map_plan"]["meetup"]["destination"] == "Station Square"
+
+    from voxbox.brain.organizer import Organizer
+
+    organizer = Organizer(tmp_path / "organizer.db")
+    organizer.state_set("last_reply", {"saved_at": 1000.0, **saved})
+    persisted = organizer.state_get("last_reply")
+    organizer.close()
+    assert persisted is not None and persisted["map_plan"]["spot"] == "Pinned Cafe"
+
+    restored_host = MapGeoHost()
+    restored = Tier0Router(mcp_host=restored_host, meetup_provider=lambda: meetup)
+    restored.restore_reply_snapshot(persisted)
+    followup = await restored.try_handle(BrainContext(transcript="what if I walk?"))
+    assert followup is not None and "Walking route" in followup.spoken
+    assert any(name == "route" and args.get("mode") == "walk" for name, args in restored_host.calls)
+    leave = [args for name, args in restored_host.calls if name == "leave_by"][-1]
+    assert leave["destination"] == "Station Square" and leave["mode"] == "walk"
+
+    malformed = Tier0Router(mcp_host=MapGeoHost(), meetup_provider=lambda: meetup)
+    malformed.restore_reply_snapshot({"map_plan": {"meetup": {"bad": 1}, "spot": "x", "mode": "walk"}})
+    assert malformed.map_assistant.plan is None
