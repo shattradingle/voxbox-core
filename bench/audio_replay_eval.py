@@ -148,10 +148,12 @@ def _score_kind(
     return False, False
 
 
-def _group_by(kind: str, transcript: str, phrase: Phrase) -> dict[str, Any]:
+def _group_by(
+    kind: str, transcript: str, phrase: Phrase, *, repair: bool = True
+) -> dict[str, Any]:
     org = Organizer(":memory:")
     try:
-        reply = org.handle(transcript) or ""
+        reply = org.handle(transcript, repair=repair) or ""
         timers, reminders, note_created = _artifacts(org)
         artifact = len(timers) + len(reminders) + (1 if note_created else 0)
         expected_artifacts = 1 if kind in {"timer", "reminder", "note"} else 0
@@ -183,3 +185,73 @@ async def transcribe_pcm(
         if event.is_final:
             final = event.text.strip()
     return final, (time.perf_counter() - t0) * 1000.0
+
+
+_NOISY_VARIANTS = {
+    "list_reminders": (
+        "Mist reminders",
+        "Missed reminders",
+        "Mist reminder",
+        "list reminder",
+        "Mister reminders",
+        "Missed reminder.",
+    ),
+    "list_notes": (
+        "List note",
+        "Mist notes",
+        "Missed notes",
+        "Missed note",
+        "Mister notes",
+        "List notes please",
+    ),
+    "list_timers": (
+        "Mist timers",
+        "Missed timers.",
+        "Mist timer",
+        "Missed timer",
+        "Mister timers",
+        "List timer",
+    ),
+}
+
+
+def noisy_command_variants() -> list[tuple[Phrase, str]]:
+    """Deterministic injected ASR-substitution variants of short list commands."""
+    phrases = {phrase.kind: phrase for phrase in PHRASES if phrase.kind in _NOISY_VARIANTS}
+    return [
+        (phrases[kind], variant)
+        for kind, variants in _NOISY_VARIANTS.items()
+        for variant in variants
+    ]
+
+
+def _summary_for_rows(rows: list[dict[str, Any]], phase: str) -> dict[str, Any]:
+    count = len(rows)
+    intent = sum(1 for row in rows if row[phase]["intent_ok"])
+    slot = sum(1 for row in rows if row[phase]["slot_ok"])
+    unintended = sum(1 for row in rows if row[phase]["unintended_action"])
+    return {
+        "count": count,
+        "intent_ok": intent,
+        "slot_ok": slot,
+        "intent_accuracy": round(intent / count, 3) if count else 0.0,
+        "slot_accuracy": round(slot / count, 3) if count else 0.0,
+        "unintended_actions": unintended,
+    }
+
+
+def evaluate_noisy_variants() -> dict[str, Any]:
+    """Evaluate the same noisy transcript set with repair off (baseline) and on."""
+    rows: list[dict[str, Any]] = []
+    for phrase, variant in noisy_command_variants():
+        before = _group_by(phrase.kind, variant, phrase, repair=False)
+        after = _group_by(phrase.kind, variant, phrase, repair=True)
+        rows.append({"target": phrase.text, "variant": variant, "before": before, "after": after})
+    return {
+        "mode": "synthetic_noisy_transcript_variants",
+        "live_evidence": False,
+        "count": len(rows),
+        "before": _summary_for_rows(rows, "before"),
+        "after": _summary_for_rows(rows, "after"),
+        "rows": rows,
+    }

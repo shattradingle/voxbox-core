@@ -16,6 +16,7 @@ from voxbox.brain.organizer_store import OrganizerStore
 from voxbox.brain.organizer_sync import OrganizerSync
 from voxbox.brain.reminders import Reminders
 from voxbox.brain.schedules import Schedules
+from voxbox.brain.speech_repair import repair_short_command
 from voxbox.brain.spoken_time import _normalize, format_when_with_date
 from voxbox.brain.voice_notes import VoiceNotes
 
@@ -40,7 +41,7 @@ class Organizer(OrganizerStore, Dictation, Schedules, Reminders, VoiceNotes, Org
             "recurrence": rule,
         }
 
-    def handle(self, text: str) -> str | None:
+    def handle(self, text: str, *, repair: bool = True) -> str | None:
         """Handle a voice transcript synchronously; return spoken reply or None if unhandled."""
         raw = text.strip()
         if not raw:
@@ -52,6 +53,8 @@ class Organizer(OrganizerStore, Dictation, Schedules, Reminders, VoiceNotes, Org
             self._ensure_open()
             if self._dictation_active():
                 return self._handle_dictation_turn(raw, norm)
+            if repair:
+                norm = _normalize(repair_short_command(norm)) or norm
             return self._handle_normal_turn(norm)
 
     def _handle_normal_turn(self, norm: str) -> str | None:

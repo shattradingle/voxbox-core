@@ -5,14 +5,20 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from voxbox.brain import language
+from voxbox.brain import conversation, language
 from voxbox.brain.tier0 import Tier0Router, _HOW_FAR_RE
 from voxbox.brain.tier1 import Tier1Client
 from voxbox.brain.tier2 import Tier2Agent
 from voxbox.brain.types import BrainContext, BrainResult, MemorySearcher
+from voxbox.brain.web_evidence import (
+    gather_web_evidence,
+    search_outage_reply,
+    web_evidence_card,
+)
+from voxbox.protocol.frames import CardFrame
 
 _DEEP_VERB_RE = re.compile(
     r"\b(?:research|compare|analy[sz]e|debug|investigate|architect|refactor|summarize\s+all|"
@@ -54,6 +60,7 @@ class BrainRouter:
         memory: MemorySearcher | None = None,
         sticky_window_s: float = 60.0,
         deep_word_threshold: int = 30,
+        web_timeout_s: float = 6.0,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.tier0 = tier0 or Tier0Router()
@@ -62,6 +69,7 @@ class BrainRouter:
         self.memory = memory
         self.sticky_window_s = sticky_window_s
         self.deep_word_threshold = deep_word_threshold
+        self.web_timeout_s = web_timeout_s
         self._clock = clock_fn or time.monotonic
         self._last_lane: Literal[0, 1, 2] = 1
         self._last_lane_ts: float = 0.0
@@ -90,6 +98,11 @@ class BrainRouter:
             ):
                 return RouteDecision(tier=0, reason="deterministic_intent", sticky=False)
 
+        if not ctx.pending_confirmation:
+            search_reason = conversation.search_reason(text, ctx.history)
+            if search_reason is not None:
+                return RouteDecision(tier=1, reason=f"web_{search_reason}", sticky=False)
+
         words = text.split()
         if _DEEP_VERB_RE.search(text) or _COMPOUND_RE.search(text) or len(words) >= self.deep_word_threshold:
             return RouteDecision(tier=2, reason="complex_or_multistep", sticky=False)
@@ -110,17 +123,75 @@ class BrainRouter:
                 snippets.append(text)
         if not snippets:
             return ctx
-        return BrainContext(
-            transcript=ctx.transcript,
-            history=ctx.history,
-            memory_snippets=snippets,
-            interrupt_note=ctx.interrupt_note,
-            speculative=ctx.speculative,
+        return replace(ctx, memory_snippets=snippets)
+
+    async def _gather_evidence(self, ctx: BrainContext) -> dict[str, Any]:
+        host = getattr(self.tier1, "mcp_host", None) or getattr(self.tier2, "mcp_host", None)
+        query = conversation.search_query(ctx.transcript, ctx.history)
+        return await gather_web_evidence(
+            host,
+            query,
+            timeout_s=self.web_timeout_s,
             abort_signal=ctx.abort_signal,
-            pending_confirmation=ctx.pending_confirmation,
-            system_prompt=ctx.system_prompt,
-            turn_id=ctx.turn_id,
         )
+
+    def _search_failure(self, evidence: dict[str, Any], start: float) -> BrainResult:
+        message = search_outage_reply(evidence)
+        return BrainResult(
+            tier=1,
+            spoken=message,
+            full_text=message,
+            provider="local",
+            model="web-evidence-guard",
+            total_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            intent="web_unavailable",
+        )
+
+    def _attach_web_card(self, result: BrainResult, evidence: dict[str, Any]) -> None:
+        card = web_evidence_card(evidence)
+        result.cards.append(
+            CardFrame(
+                id=f"web-{int(time.time() * 1000)}",
+                kind=str(card.get("kind", "web_evidence")),
+                title=str(card.get("title", "Web sources")),
+                summary=str(card.get("summary", "")),
+                payload=dict(card.get("payload", {})),
+            )
+        )
+
+    async def _prepare_web(
+        self, ctx: BrainContext, enriched: BrainContext, start: float
+    ) -> tuple[BrainContext, dict[str, Any] | None, BrainResult | None]:
+        if not conversation.needs_web_search(ctx.transcript, ctx.history):
+            return enriched, None, None
+        evidence = await self._gather_evidence(enriched)
+        if ctx.abort_signal is not None and ctx.abort_signal.is_set():
+            return enriched, None, BrainResult(tier=1, spoken="", full_text="", aborted=True)
+        if not evidence.get("ok"):
+            return enriched, None, self._search_failure(evidence, start)
+        return replace(enriched, web_evidence=evidence), evidence, None
+
+    async def _execute_route(
+        self,
+        decision: RouteDecision,
+        enriched: BrainContext,
+        *,
+        on_delta: Callable[[str], Any] | None,
+        on_filler: Callable[[str], Any] | None,
+    ) -> BrainResult:
+        if decision.tier == 2 and self.tier2 is not None:
+            result = await self.tier2.run(enriched, on_filler=on_filler, on_delta=on_delta)
+            self.mark_lane(2)
+            return result
+        if self.tier1 is not None:
+            result = await self.tier1.complete(enriched, on_delta=on_delta)
+            self.mark_lane(1)
+            return result
+        if self.tier2 is not None:
+            result = await self.tier2.run(enriched, on_filler=on_filler, on_delta=on_delta)
+            self.mark_lane(2)
+            return result
+        raise RuntimeError("BrainRouter requires at least tier1 or tier2 configured")
 
     async def handle(
         self,
@@ -137,19 +208,18 @@ class BrainRouter:
 
         decision = self.classify(ctx)
         enriched = self._attach_memory(ctx)
-
-        if decision.tier == 2 and self.tier2 is not None:
-            result = await self.tier2.run(enriched, on_filler=on_filler, on_delta=on_delta)
-            self.mark_lane(2)
-        elif self.tier1 is not None:
-            result = await self.tier1.complete(enriched, on_delta=on_delta)
-            self.mark_lane(1)
-        elif self.tier2 is not None:
-            result = await self.tier2.run(enriched, on_filler=on_filler, on_delta=on_delta)
-            self.mark_lane(2)
-        else:
-            raise RuntimeError("BrainRouter requires at least tier1 or tier2 configured")
-
+        hint = conversation.focus_hint(ctx.transcript, ctx.history)
+        if hint:
+            enriched = replace(enriched, conversation_hint=hint)
+        start = time.perf_counter()
+        enriched, evidence, failure = await self._prepare_web(ctx, enriched, start)
+        if failure is not None:
+            return failure
+        result = await self._execute_route(
+            decision, enriched, on_delta=on_delta, on_filler=on_filler
+        )
+        if evidence is not None and not result.aborted:
+            self._attach_web_card(result, evidence)
         if result.spoken:
             self.tier0.remember_reply(spoken=result.spoken, full_text=result.full_text)
         return result

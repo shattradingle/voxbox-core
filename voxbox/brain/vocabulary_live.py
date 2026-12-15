@@ -6,6 +6,7 @@ import logging
 import sqlite3
 from pathlib import Path
 
+from voxbox.brain.speech_repair import repair_short_command
 from voxbox.brain.vocabulary import Vocabulary
 from voxbox.config import VocabularySettings, VoxboxSettings
 
@@ -62,11 +63,13 @@ def close_vocabulary(vocab: Vocabulary | None) -> None:
 
 
 def correct_transcript(vocab: Vocabulary | None, transcript: str) -> str:
-    """Apply confident aliases and close spellings to a final ASR transcript."""
-    if vocab is None or not transcript:
+    """Apply confident vocabulary aliases, then repair short noisy list commands."""
+    if not transcript:
         return transcript
-    try:
-        return vocab.suggest(transcript) or transcript
-    except _VOCAB_ERRORS as exc:
-        logger.debug("Vocabulary correction skipped: %s", exc)
-        return transcript
+    corrected = transcript
+    if vocab is not None:
+        try:
+            corrected = vocab.suggest(transcript) or transcript
+        except _VOCAB_ERRORS as exc:
+            logger.debug("Vocabulary correction skipped: %s", exc)
+    return repair_short_command(corrected)

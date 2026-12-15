@@ -19,6 +19,7 @@ from voxbox.daemon_turn_context import (
 from voxbox.daemon_turn_metrics import announce_turn_metrics, build_turn_metrics
 from voxbox.daemon_turn_reply import deliver_reply
 from voxbox.daemon_turn_trace import _finish_trace, _record_trace_brain, _start_trace
+from voxbox.daemon_turn_stream import _delta_streamer
 from voxbox.daemon_types import BrainReply
 from voxbox.protocol.bus import AbortSignal
 from voxbox.protocol.frames import TTSAudioFrame
@@ -282,12 +283,14 @@ async def _run_turn(
         daemon, {"type": "asr", "text": transcript, "is_final": True, "turn_id": turn_id}
     )
     await broadcast_control(daemon, {"type": "state", "state": "thinking"})
+    on_delta, stream_tasks, stream_chunks = _delta_streamer(daemon, turn_id, abort_sig)
     context = {
         "turn_id": turn_id,
         "history": list(daemon._history[-10:]),
         "memory_snippets": [] if local is not None else query_memory(daemon, transcript),
         "abort_signal": abort_sig,
         "stop_event": abort_sig,
+        "on_delta": on_delta,
     }
     t_llm = time.perf_counter()
     if local is not None:
@@ -297,6 +300,8 @@ async def _run_turn(
             raw_reply = await daemon.components.brain.respond(transcript, context)
         except (EmptyStreamError, ProviderUnavailableError, TimeoutError, OSError):
             raw_reply = BrainReply(text="I couldn't reach the assistant. Local commands still work.")
+    if stream_tasks:
+        await asyncio.gather(*stream_tasks, return_exceptions=True)
     if daemon.desk:
         daemon.desk.start_watch(daemon.components.mcp_host)
     llm_ttft_ms = (time.perf_counter() - t_llm) * 1000.0
@@ -306,7 +311,12 @@ async def _run_turn(
         return
 
     spoken_text = await deliver_reply(
-        daemon, transcript, raw_reply, local is not None, turn_id
+        daemon,
+        transcript,
+        raw_reply,
+        local is not None,
+        turn_id,
+        streamed=bool(stream_chunks),
     )
     tts_ttfa_ms = await _stream_tts(daemon, spoken_text, turn_id, abort_sig, session_id=session_id)
     if abort_sig.aborted:

@@ -25,6 +25,8 @@ class BrainContext:
     transcript: str
     history: list[dict[str, Any]] = field(default_factory=list)
     memory_snippets: list[str] = field(default_factory=list)
+    conversation_hint: str | None = None
+    web_evidence: dict[str, Any] | None = None
     interrupt_note: str | None = None
     speculative: bool = False
     abort_signal: AbortSignal | None = None
@@ -45,6 +47,7 @@ class BrainResult:
     ttft_ms: float = 0.0
     total_ms: float = 0.0
     card: CardFrame | None = None
+    cards: list[CardFrame] = field(default_factory=list)
     action: str | None = None
     intent: str | None = None
     aborted: bool = False

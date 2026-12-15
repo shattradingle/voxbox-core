@@ -21,14 +21,18 @@ from voxbox.desk_brief import DeskBrief
 from voxbox.desk_controls import DeskControls
 from voxbox.desk_context import DeskContext
 from voxbox.desk_delivery import DeskDelivery
+from voxbox.desk_memory import DeskMemory
 from voxbox.desk_vocabulary import DeskVocabulary
 from voxbox.desk_watch import DeskWatch
 from voxbox.diagnostics import DiagnosticsStore
 
 
-class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelivery, DeskWatch):
-    def __init__(self, path: Path, gateway, router, vocabulary=None):
+class VoiceDesk(
+    DeskBrief, DeskVocabulary, DeskMemory, DeskControls, DeskContext, DeskDelivery, DeskWatch
+):
+    def __init__(self, path: Path, gateway, router, vocabulary=None, memory=None):
         self.gateway = gateway
+        self.memory = memory
         self.router = router
         self.trips = router.tier0.trips
         self.trips.request = self.request_location
@@ -102,6 +106,11 @@ class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelive
         return True, "There's nothing to choose between."
 
     def local(self, text, request=None):
+        if (memory_reply := self._memory_control(text)) is not None:
+            return memory_reply
+        return self._local_body(text, request)
+
+    def _local_body(self, text, request=None):
         command = text.lower().strip(" .!?")
         if (draft := self.organizer.current_draft()) is not None:
             if command in {"save and run that prompt", "run this dictation", "send this to the worker"}:

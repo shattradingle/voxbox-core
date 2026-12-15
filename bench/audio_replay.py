@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import statistics
 from pathlib import Path
 from typing import Any
 
@@ -25,12 +24,15 @@ from bench.audio_replay_eval import (
     Phrase,
     _group_by,
     _rms,
+    evaluate_noisy_variants,
     mix_noise,
     normalize_text,
     read_wav,
     resample_int16,
     transcribe_pcm,
 )
+from bench.audio_replay_fixtures import evaluate_route_change, evaluate_two_speaker
+from bench.audio_replay_report import build_summary
 from voxbox.audio.echo import EchoGate
 from voxbox.audio.frontend import AudioFrontend
 from voxbox.audio.stt import MoonshineSTTAdapter
@@ -48,6 +50,9 @@ class AudioReplay:
         self.latencies_ms: list[float] = []
         self.frontend_backend = "unknown"
         self.model_notes: list[str] = []
+        self.noisy_result: dict[str, Any] = {}
+        self.two_speaker_result: dict[str, Any] = {}
+        self.route_change_result: dict[str, Any] = {}
 
     def _load_models(self) -> tuple[Any, MoonshineSTTAdapter, AudioFrontend, TurnDetector, np.ndarray]:
         piper_path = find_model_path(
@@ -109,7 +114,8 @@ class AudioReplay:
         stt_ms: float,
     ) -> None:
         self.latencies_ms.append(stt_ms)
-        outcome = _group_by(phrase.kind, transcript, phrase)
+        baseline = _group_by(phrase.kind, transcript, phrase, repair=False)
+        outcome = _group_by(phrase.kind, transcript, phrase, repair=True)
         frontend.reset()
         active_any = False
         end_active = False
@@ -132,6 +138,10 @@ class AudioReplay:
                 "slot_ok": outcome["slot_ok"],
                 "unintended_action": outcome["unintended_action"],
                 "reply": outcome["reply"],
+                "baseline_intent_ok": baseline["intent_ok"],
+                "baseline_slot_ok": baseline["slot_ok"],
+                "baseline_unintended_action": baseline["unintended_action"],
+                "baseline_reply": baseline["reply"],
                 "stt_ms": round(stt_ms, 2),
                 "vad_speech_detected": active_any,
                 "vad_end_inactive": not end_active,
@@ -225,60 +235,13 @@ class AudioReplay:
             await self._run_phrase_bank(voice, stt, frontend, turn, noise)
             await self._run_fixtures(stt)
             await self._run_echo(stt)
-            return self.summary()
+            self.two_speaker_result = evaluate_two_speaker(self.fixtures, frontend)
+            self.route_change_result = evaluate_route_change(self.fixtures)
+            self.noisy_result = evaluate_noisy_variants()
+            return build_summary(self)
         finally:
             frontend.close()
             stt.close()
-
-    def summary(self) -> dict[str, Any]:
-        total = len(self.samples)
-        by_cond: dict[str, dict[str, Any]] = {}
-        for cond in ("clean", "street_10db", "street_5db"):
-            rows = [r for r in self.samples if r["condition"] == cond]
-            if not rows:
-                continue
-            by_cond[cond] = {
-                "count": len(rows),
-                "normalized_match": sum(1 for r in rows if r["normalized_match"]),
-                "intent_ok": sum(1 for r in rows if r["intent_ok"]),
-                "slot_ok": sum(1 for r in rows if r["slot_ok"]),
-                "unintended_actions": sum(1 for r in rows if r["unintended_action"]),
-                "turn_complete": sum(1 for r in rows if r["turn_complete"]),
-                "vad_speech_detected": sum(1 for r in rows if r["vad_speech_detected"]),
-                "vad_end_inactive": sum(1 for r in rows if r["vad_end_inactive"]),
-                "stt_p50_ms": round(statistics.median([r["stt_ms"] for r in rows]), 2),
-                "stt_p95_ms": round(sorted([r["stt_ms"] for r in rows])[max(0, int(len(rows) * 0.95) - 1)], 2),
-            }
-        lat = sorted(self.latencies_ms)
-        return {
-            "mode": "simulated_audio_replay",
-            "seed": self.seed,
-            "live_evidence": False,
-            "audio_requests": total,
-            "stt_model": "moonshine small streaming (offline)",
-            "tts_model": "piper en_GB-alan-medium (offline)",
-            "turn_model": "smart-turn-v3.2-cpu",
-            "vad_backend": self.frontend_backend,
-            "summary": {
-                "normalized_match": sum(1 for r in self.samples if r["normalized_match"]),
-                "intent_ok": sum(1 for r in self.samples if r["intent_ok"]),
-                "slot_ok": sum(1 for r in self.samples if r["slot_ok"]),
-                "unintended_actions": sum(1 for r in self.samples if r["unintended_action"]),
-                "turn_complete": sum(1 for r in self.samples if r["turn_complete"]),
-                "vad_speech_detected": sum(1 for r in self.samples if r["vad_speech_detected"]),
-                "vad_end_inactive": sum(1 for r in self.samples if r["vad_end_inactive"]),
-            },
-            "by_condition": by_cond,
-            "latency_ms": {
-                "count": len(lat),
-                "p50": round(statistics.median(lat), 2) if lat else 0.0,
-                "p95": round(lat[min(len(lat) - 1, int(len(lat) * 0.95))], 2) if lat else 0.0,
-                "max": round(max(lat), 2) if lat else 0.0,
-            },
-            "fixtures": self.fixture_results,
-            "echo": self.echo_results,
-            "samples": self.samples,
-        }
 
 
 async def run_audio_replay(fixtures: Path | None = None) -> dict[str, Any]:
@@ -296,11 +259,17 @@ def main() -> int:
     if args.json_out:
         args.json_out.write_text(text + "\n", encoding="utf-8")
     print(text)
+    noisy = summary["noisy_set"]
     failed = (
         summary["summary"]["intent_ok"] < summary["audio_requests"] - 3
         or summary["summary"]["unintended_actions"] > 0
         or any(not item["keywords_ok"] for item in summary["fixtures"])
         or any(item["drop"] != item["expected_drop"] for item in summary["echo"])
+        or noisy["after"]["intent_accuracy"] < 0.9
+        or noisy["after"]["slot_accuracy"] < 0.9
+        or noisy["after"]["unintended_actions"] > 0
+        or not summary["two_speaker"].get("passed", False)
+        or not summary["route_change"].get("passed", False)
     )
     return 1 if failed else 0
 

@@ -217,3 +217,189 @@ def test_router_keeps_quick_local_commands_in_tier0() -> None:
 
     # Conversational questions still go to the fast LLM lane.
     assert router.classify(BrainContext(transcript="what is the capital of japan")).tier == 1
+
+
+# --- Map assistance: meetup/Agenda context, nearest vs pinned, modes, backup, disruption ---
+
+
+class MapGeoHost:
+    """Deterministic read-only geo tool host for map-planning scenarios."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.refreshed = False
+        self.leave_fail = False
+
+    def has_tool(self, name: str) -> bool:
+        return name in {
+            "search_place", "place_hours", "leave_by", "route", "how_far", "transit",
+        }
+
+    async def call_tool(self, name: str, args: dict, **_kw) -> SimpleNamespace:
+        self.calls.append((name, dict(args)))
+        if name == "search_place":
+            return SimpleNamespace(
+                ok=True,
+                state={
+                    "query": args.get("query"),
+                    "places": [
+                        {"name": "Far Cafe", "distance_m": 420, "lat": 51.501, "lon": -0.12},
+                        {"name": "Near Cafe", "distance_m": 90, "lat": 51.500, "lon": -0.12},
+                    ],
+                },
+                summary="found 2 places",
+                card=None,
+            )
+        if name == "route":
+            return SimpleNamespace(
+                ok=True,
+                state={"destination": args.get("destination"), "mode": args.get("mode", "walk"), "duration_min": 20.0, "distance_m": 1600},
+                summary="20 minutes walking.",
+                card=None,
+            )
+        if name == "place_hours":
+            dest = str(args.get("destination", ""))
+            return SimpleNamespace(
+                ok=True,
+                state={
+                    "destination": dest,
+                    "hours_known": True,
+                    "open_at_arrival": True,
+                    "closes_at": "22:00",
+                    "freshness": "checked now",
+                },
+                summary=f"{dest} is open until 22:00.",
+                card=None,
+            )
+        if name == "leave_by":
+            if self.leave_fail:
+                return SimpleNamespace(ok=False, state={}, summary="Maps didn't respond. Try again.", card=None)
+            if args.get("refresh"):
+                self.refreshed = True
+            state = {
+                "destination": args.get("destination"),
+                "arrive_by": args.get("arrive_by"),
+                "mode": args.get("mode"),
+                "buffer_min": args.get("buffer_min"),
+                "feasible": True,
+                "leave_by": "14:45",
+                "slack_min": 12.0,
+                "disruptions": [],
+                "freshness": "fresh",
+            }
+            if args.get("refresh"):
+                state["slack_min"] = 4.0
+                state["leave_by"] = "14:50"
+                state["disruptions"] = ["Minor delays on the bus"]
+            return SimpleNamespace(ok=True, state=state, summary="you can make it", card=None)
+        return SimpleNamespace(ok=False, state={}, summary="unsupported", card=None)
+
+
+def _meetup(**overrides):
+    from voxbox.brain.map_assistant import MeetupContext
+
+    base = {
+        "title": "Project meetup",
+        "destination": "Station Square",
+        "arrive_by": "15:30",
+        "backup_spot": "Backup Cafe",
+        "pinned_food_spot": "Pinned Cafe",
+        "cuisine": "food",
+        "food_minutes": 15,
+        "spare_minutes": 5,
+        "cost_note": "about £8-12",
+        "agenda_source": "synthetic agenda",
+        "as_of": "today",
+    }
+    base.update(overrides)
+    return MeetupContext(**base)
+
+
+@pytest.mark.asyncio
+async def test_map_food_plan_nearest_vs_pinned_and_running_vs_walking() -> None:
+    meetup = _meetup()
+    nearest_host = MapGeoHost()
+    nearest_router = Tier0Router(mcp_host=nearest_host, meetup_provider=lambda: meetup)
+    nearest = await nearest_router.try_handle(
+        BrainContext(transcript="can I grab the nearest food before meeting them?")
+    )
+    assert nearest is not None and nearest.intent == "map_plan"
+    assert "Near Cafe" in nearest.spoken and "Pinned Cafe" not in nearest.spoken
+    assert nearest.card is not None and nearest.card.payload["pinned"] is False
+    assert any(name == "search_place" for name, _ in nearest_host.calls)
+
+    pinned_host = MapGeoHost()
+    pinned_router = Tier0Router(mcp_host=pinned_host, meetup_provider=lambda: meetup)
+    pinned = await pinned_router.try_handle(
+        BrainContext(transcript="can I grab food before meeting them?")
+    )
+    assert pinned is not None and pinned.intent == "map_plan"
+    assert "Pinned Cafe" in pinned.spoken
+    assert pinned.card is not None and pinned.card.payload["pinned"] is True
+    assert all(name != "search_place" for name, _ in pinned_host.calls)
+
+    walk = await pinned_router.try_handle(BrainContext(transcript="what if I walk?"))
+    assert walk is not None and "Walking route" in walk.spoken
+    assert any(name == "route" and args.get("mode") == "walk" for name, args in pinned_host.calls)
+    run = await pinned_router.try_handle(BrainContext(transcript="what if I ran?"))
+    assert run is not None and "Running that route" in run.spoken
+    assert "versus 20.0 min walking" in run.spoken
+    route_calls = [args for name, args in pinned_host.calls if name == "route"]
+    assert len(route_calls) == 2 and all(args.get("mode") == "walk" for args in route_calls)
+
+
+@pytest.mark.asyncio
+async def test_map_plan_backup_spare_and_disruption_recompute() -> None:
+    meetup = _meetup()
+    host = MapGeoHost()
+    router = Tier0Router(mcp_host=host, meetup_provider=lambda: meetup)
+    first = await router.try_handle(BrainContext(transcript="can I grab food before meeting them?"))
+    assert first is not None
+    first_leave = [args for name, args in host.calls if name == "leave_by"][-1]
+    assert first_leave["buffer_min"] == 20 and first_leave["refresh"] is False
+    assert first_leave["mode"] == "best"
+
+    walk = await router.try_handle(BrainContext(transcript="what if I walk?"))
+    assert walk is not None
+    walk_leave = [args for name, args in host.calls if name == "leave_by"][-1]
+    assert walk_leave["mode"] == "walk"
+
+    backup = await router.try_handle(
+        BrainContext(transcript="actually the backup spot, and I need ten minutes spare")
+    )
+    assert backup is not None
+    assert "Backup Cafe" in backup.spoken
+    assert "25 min buffer" in backup.spoken
+    assert backup.card is not None and backup.card.payload["spot"] == "Backup Cafe"
+    assert backup.card.payload["spare_minutes"] == 10
+    backup_leave = [args for name, args in host.calls if name == "leave_by"][-1]
+    assert backup_leave["buffer_min"] == 25
+
+    disruption = await router.try_handle(
+        BrainContext(transcript="then there's a service disruption on the bus")
+    )
+    assert disruption is not None
+    assert host.refreshed is True
+    assert "Minor delays on the bus" in disruption.spoken
+    assert "slack 4 min" in disruption.spoken or "14:50" in disruption.spoken
+    assert disruption.card is not None and disruption.card.payload["disruptions"]
+
+
+@pytest.mark.asyncio
+async def test_map_plan_clarifies_missing_context_and_missing_data() -> None:
+    missing = Tier0Router(mcp_host=MapGeoHost())
+    res = await missing.try_handle(
+        BrainContext(transcript="can I grab food before meeting them?")
+    )
+    assert res is not None
+    assert "Which meeting" in res.spoken
+
+    meetup = _meetup(backup_spot=None, pinned_food_spot=None, cost_note=None)
+    host = MapGeoHost()
+    router = Tier0Router(mcp_host=host, meetup_provider=lambda: meetup)
+    started = await router.try_handle(BrainContext(transcript="can I grab food before meeting them?"))
+    assert started is not None and "Near Cafe" in started.spoken
+    no_backup = await router.try_handle(BrainContext(transcript="actually the backup spot"))
+    assert no_backup is not None and "backup spot" in no_backup.spoken.lower()
+    assert "Which place" in no_backup.spoken
+    assert "don't have cost data" in started.spoken

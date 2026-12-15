@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from voxbox.brain import language
+from voxbox.brain.map_assistant import MapAssistant, MeetupContext
 from voxbox.brain.speech_gate import gateForSpeech
 from voxbox.brain.style import detect_modifier
 from voxbox.brain.tier0_patterns import (
@@ -46,6 +47,22 @@ from voxbox.protocol.frames import CardFrame
 __all__ = ["Tier0Result", "Tier0Router"]
 
 
+def _emit_card(router: Tier0Router, card_dict: dict[str, Any] | None) -> CardFrame | None:
+    if not card_dict:
+        return None
+    card = CardFrame(
+        id=f"card-{uuid.uuid4().hex[:10]}",
+        kind=str(card_dict.get("kind", "info")),
+        title=str(card_dict.get("title", "Details")),
+        summary=str(card_dict.get("summary", "")),
+        payload=dict(card_dict.get("payload", {})),
+        actions=list(card_dict.get("actions", [])),
+    )
+    if router.dash_bus is not None:
+        router.dash_bus.publish(card)
+    return card
+
+
 class Tier0Router(Tier0SnapshotMixin):
     """0 ms deterministic local intent handler; strictly bypassed when confirmation is pending."""
 
@@ -56,11 +73,17 @@ class Tier0Router(Tier0SnapshotMixin):
         mcp_host: MCPHost | None = None,
         dash_bus: DashBus | None = None,
         now_dt_fn: Callable[[], dt.datetime] | None = None,
+        meetup_provider: Callable[[], MeetupContext | None] | None = None,
     ) -> None:
         self.trips = Trips()
         self.timer_store = timer_store or TimerStore()
         self.mcp_host = mcp_host
         self.dash_bus = dash_bus
+        self.map_assistant = MapAssistant(
+            mcp_host=mcp_host,
+            meetup_provider=meetup_provider,
+            dash_bus=dash_bus,
+        )
         self._now_dt = now_dt_fn or dt.datetime.now
         self._last_spoken: str = ""
         self._last_full: str = ""
@@ -70,21 +93,6 @@ class Tier0Router(Tier0SnapshotMixin):
     def remember_reply(self, *, spoken: str, full_text: str | None = None) -> None:
         self._last_spoken = spoken
         self._last_full = full_text if full_text is not None else spoken
-
-    def _emit_card(self, card_dict: dict[str, Any] | None) -> CardFrame | None:
-        if not card_dict:
-            return None
-        card = CardFrame(
-            id=f"card-{uuid.uuid4().hex[:10]}",
-            kind=str(card_dict.get("kind", "info")),
-            title=str(card_dict.get("title", "Details")),
-            summary=str(card_dict.get("summary", "")),
-            payload=dict(card_dict.get("payload", {})),
-            actions=list(card_dict.get("actions", [])),
-        )
-        if self.dash_bus is not None:
-            self.dash_bus.publish(card)
-        return card
 
     def _details_reply(self) -> Tier0Result:
         """Speak a capped slice of the last full reply and push the rest to a card."""
@@ -237,11 +245,17 @@ class Tier0Router(Tier0SnapshotMixin):
             return intent, {"destination": follow.destination}
         return None
 
+    async def _quick_geo_prelude(self, norm: str) -> Tier0Result | None:
+        if msg := self.trips.command(norm):
+            return Tier0Result(intent="trip", spoken=msg, full_text=msg)
+        origin = await self.trips.origin()
+        return await self.map_assistant.try_handle(norm, origin=origin)
+
     async def _handle_quick_geo(self, norm: str, speculative: bool) -> Tier0Result | None:
         if self.mcp_host is None:
             return None
-        if not speculative and (msg := self.trips.command(norm)):
-            return Tier0Result(intent="trip", spoken=msg, full_text=msg)
+        if not speculative and (prelude := await self._quick_geo_prelude(norm)) is not None:
+            return prelude
         tool_name, args = self._geo_intent(norm)
         if tool_name is None:
             return None
@@ -263,7 +277,7 @@ class Tier0Router(Tier0SnapshotMixin):
         summary = self.trips.spoken(res.summary)
         if "destination" in args and self.trips.label and re.match(r"^-?\d+\.\d+,", args["destination"]):
             summary = summary.replace(args["destination"], self.trips.label)
-        card = self._emit_card(res.card)
+        card = _emit_card(self, res.card)
         return Tier0Result(
             intent="quick_geo",
             spoken=summary,

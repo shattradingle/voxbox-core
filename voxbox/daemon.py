@@ -225,13 +225,20 @@ class VoxboxDaemon:
         if self.data_dir and isinstance(self.components.brain, RealBrainRouterAdapter):
             self.vocabulary = open_vocabulary(self._vocabulary_settings)
             self.desk = VoiceDesk(
-                self.data_dir, self.gateway, self.components.brain.router, self.vocabulary
+                self.data_dir,
+                self.gateway,
+                self.components.brain.router,
+                self.vocabulary,
+                memory=self.components.memory,
             )
             self.desk.start_watch(self.components.mcp_host)
             self.gateway.handlers.on_session_open = self.desk.opened
             self.gateway.handlers.on_control = self.desk.control
         if self.components.mcp_host is not None:
             self.components.mcp_host.request_approval = self.request_approval
+            from voxbox.mcp.builtin import ensure_builtin_web_search
+
+            await ensure_builtin_web_search(self.components.mcp_host)
             for cfg in self.components.mcp_servers:
                 try:
                     await self.components.mcp_host.connect_server(cfg)

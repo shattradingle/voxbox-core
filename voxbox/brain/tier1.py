@@ -116,7 +116,7 @@ class Tier1Client:
         mcp_host: MCPHost | None = None,
         dash_bus: DashBus | None = None,
         http_client: httpx.AsyncClient | None = None,
-        max_tokens: int = 256,
+        max_tokens: int = 384,
         temperature: float = 0.2,
     ) -> None:
         self.providers: list[ProviderEndpoint] = list(providers or DEFAULT_FAST_PROVIDERS)

@@ -52,6 +52,7 @@ class BrainReply:
     text: str
     cards: list[dict[str, Any]] = field(default_factory=list)
     tier: str = "tier0"
+    full_text: str | None = None
 
 
 @dataclass(frozen=True)

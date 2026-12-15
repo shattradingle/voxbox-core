@@ -22,6 +22,18 @@ if TYPE_CHECKING:
     from voxbox.mcp.host import MCPHost
 
 
+async def ensure_builtin_web_search(host: MCPHost) -> bool:
+    """Mount the built-in read-only web_search/web_fetch pack once per host."""
+    has_tool = getattr(host, "has_tool", None)
+    mount_inproc = getattr(host, "mount_inproc", None)
+    if not callable(has_tool) or not callable(mount_inproc):
+        return False
+    if has_tool("web_search"):
+        return False
+    await mount_inproc("web_search", create_web_search_server())
+    return True
+
+
 async def mount_builtin_servers(
     host: MCPHost,
     *,
@@ -57,5 +69,6 @@ __all__ = [
     "create_safe_shell_server",
     "create_timers_server",
     "create_web_search_server",
+    "ensure_builtin_web_search",
     "mount_builtin_servers",
 ]

@@ -99,6 +99,20 @@ class RealSpeechGateAdapter:
         return res.spoken, cards
 
 
+def _memory_snippet(item: Any) -> str:
+    if isinstance(item, dict):
+        for key in ("text", "content", "summary"):
+            value = item.get(key)
+            if value:
+                return str(value).strip()
+        return ""
+    for attr in ("text", "content", "summary"):
+        value = getattr(item, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return str(item).strip()
+
+
 class RealBrainRouterAdapter:
     """Adapter wiring voxbox.brain.router.BrainRouter into VoxboxDaemon."""
 
@@ -106,7 +120,7 @@ class RealBrainRouterAdapter:
         self.router = router
 
     async def respond(self, transcript: str, context: dict[str, Any]) -> BrainReply:
-        snippets = [str(getattr(s, "content", s)) for s in (context.get("memory_snippets") or [])]
+        snippets = [_memory_snippet(s) for s in (context.get("memory_snippets") or [])]
         ctx = BrainContext(
             transcript=transcript,
             history=list(context.get("history") or []),
@@ -114,7 +128,11 @@ class RealBrainRouterAdapter:
             abort_signal=context.get("abort_signal"),
             turn_id=context.get("turn_id"),
         )
-        res = await self.router.handle(ctx)
+        on_delta = context.get("on_delta")
+        if on_delta is None:
+            res = await self.router.handle(ctx)
+        else:
+            res = await self.router.handle(ctx, on_delta=on_delta)
         raw_cards: list[Any] = []
         single = getattr(res, "card", None)
         if single is not None:
@@ -126,10 +144,12 @@ class RealBrainRouterAdapter:
             or getattr(res, "full_text", "")
             or getattr(res, "text", "")
         )
+        full_text = str(getattr(res, "full_text", "") or "") or text
         return BrainReply(
             text=text,
             cards=[_card_to_dict(c) for c in raw_cards],
             tier=str(getattr(res, "tier", "tier0")),
+            full_text=full_text,
         )
 
 

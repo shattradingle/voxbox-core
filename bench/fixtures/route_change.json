@@ -1,0 +1,13 @@
+{
+  "name": "synthetic_route_change",
+  "kind": "route_change",
+  "live_evidence": false,
+  "description": "Synthetic handset route and call transitions for the shadow-mode heads-up gate; no live device involved.",
+  "steps": [
+    {"route": "headphones", "call_active": false, "live_speaking_enabled": true, "expected": "allowed"},
+    {"route": "speaker", "call_active": false, "live_speaking_enabled": true, "expected": "headphones_untrusted"},
+    {"route": "headphones", "call_active": true, "live_speaking_enabled": true, "expected": "in_call"},
+    {"route": "headphones", "call_active": false, "live_speaking_enabled": true, "expected": "allowed"},
+    {"route": "headphones", "call_active": false, "live_speaking_enabled": false, "expected": "shadow_only"}
+  ]
+}
