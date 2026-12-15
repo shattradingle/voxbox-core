@@ -74,6 +74,7 @@ class ClientSession:
     authenticated: bool = False
     client_name: str = "unknown"
     route: str = "headphones"
+    in_call: bool = False
     location: tuple[float, float] | None = None
     connected_at: float = field(default_factory=time.monotonic)
     last_seen: float = field(default_factory=time.monotonic)
@@ -114,6 +115,8 @@ async def complete_hello(gateway: WSGateway, session: ClientSession, data: dict[
     session.client_name = str(data.get("client", "unknown"))
     if "route" in data:
         session.route = str(data["route"])
+    if "in_call" in data or "call_active" in data:
+        session.in_call = data.get("in_call") is True or data.get("call_active") is True
     await session.websocket.send_json(
         {
             "type": "hello",
@@ -189,11 +192,33 @@ async def _on_route(_gw: WSGateway, session: ClientSession, data: dict[str, Any]
     session.route = str(data.get("route", session.route))
 
 
+async def _on_call(_gw: WSGateway, session: ClientSession, data: dict[str, Any]) -> None:
+    session.in_call = data.get("active") is True or data.get("in_call") is True
+
+
 async def _on_loc(_gw: WSGateway, session: ClientSession, data: dict[str, Any]) -> None:
     lat = data.get("lat")
     lon = data.get("lon")
     if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
         session.location = (float(lat), float(lon))
+
+
+async def _handle_control_frame(
+    gateway: WSGateway,
+    session: ClientSession,
+    ftype: str,
+    data: dict[str, Any],
+) -> bool:
+    if ftype not in {"location_mode", "loc", "result_ack", "route", "call"}:
+        return False
+    if gateway.handlers.on_control is None:
+        return False
+    if ftype == "route":
+        session.route = str(data.get("route", session.route))
+    elif ftype == "call":
+        session.in_call = data.get("active") is True or data.get("in_call") is True
+    await gateway.handlers.on_control(session.session_id, data)
+    return True
 
 
 async def _on_text(gw: WSGateway, session: ClientSession, data: dict[str, Any]) -> None:
@@ -233,6 +258,7 @@ _FRAME_DISPATCH: dict[str, Callable[[WSGateway, ClientSession, dict[str, Any]], 
     "ping": _on_ping,
     "pong": _on_pong,
     "route": _on_route,
+    "call": _on_call,
     "loc": _on_loc,
     "text": _on_text,
     "barge_in": _on_barge,
@@ -260,8 +286,7 @@ async def handle_text_frame(gateway: WSGateway, session: ClientSession, raw_text
     if not session.authenticated:
         return await _handle_unauth_frame(gateway, session, ftype, data)
 
-    if ftype in {"location_mode", "loc", "result_ack"} and gateway.handlers.on_control:
-        await gateway.handlers.on_control(session.session_id, data)
+    if await _handle_control_frame(gateway, session, ftype, data):
         return True
     client_msg_id = data.get("client_msg_id")
     if isinstance(client_msg_id, str) and client_msg_id:

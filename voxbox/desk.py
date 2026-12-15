@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from voxbox.brain.brief_store import BriefStore
+from voxbox.brain.heads_up import DeviceState, QuietHours
 from voxbox.brain.inbox import InboxEngine
 from voxbox.brain.jobs import Jobs, ReviewWorker
 from voxbox.brain.organizer import Organizer
@@ -58,6 +59,10 @@ class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelive
         self.alerts = {}
         self._inbox_ids: dict[str, str] = {}
         self._schedule_rev = -1
+        self.device = DeviceState()
+        self.quiet_hours = QuietHours()
+        self._heads_up_seen: set[str] = set()
+        self.last_heads_up = None
         self.watch_task = None
         self.delivery = asyncio.create_task(self._deliver())
 
@@ -85,6 +90,7 @@ class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelive
 
     def disconnect(self):
         self.session = None
+        self.device = DeviceState()
         self.sent.clear()
         self.location_enabled = False
         self.trips.clear()
@@ -92,6 +98,14 @@ class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelive
             self.watch_task.cancel()
 
     async def opened(self, sid, data):
+        self.device = DeviceState.from_report(
+            connected=True,
+            route=str(data.get("route") or self.device.route),
+            in_call=(
+                data.get("in_call") is True
+                or data.get("call_active") is True
+            ),
+        )
         if data.get("results") is True:
             self.session = sid
             self._schedule_rev = -1
@@ -99,15 +113,28 @@ class VoiceDesk(DeskBrief, DeskVocabulary, DeskControls, DeskContext, DeskDelive
     async def control(self, sid, data):
         if sid != self.session:
             return
-        if data["type"] == "location_mode":
-            self.location_enabled = data.get("enabled") is True
-            if not self.location_enabled:
-                self.trips.clear()
-        elif data["type"] == "loc" and self.location_enabled:
+        kind = data.get("type")
+        if kind == "route":
+            self.device = self.device.with_route(str(data.get("route", "")))
+            return
+        if kind == "call":
+            self.device = self.device.with_call(
+                data.get("active") is True or data.get("in_call") is True
+            )
+            return
+        if kind == "location_mode":
+            self._set_location_mode(data.get("enabled") is True)
+            return
+        if kind == "loc" and self.location_enabled:
             self.trips.update(data)
-        elif data["type"] == "result_ack":
-            event = str(data.get("event_id", ""))
-            self._acknowledge(event)
+            return
+        if kind == "result_ack":
+            self._acknowledge(str(data.get("event_id", "")))
+
+    def _set_location_mode(self, enabled: bool):
+        self.location_enabled = enabled
+        if not enabled:
+            self.trips.clear()
 
     async def close(self):
         self.disconnect()

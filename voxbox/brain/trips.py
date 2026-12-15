@@ -4,12 +4,12 @@ import asyncio
 import re
 import time
 from urllib.parse import parse_qs, urlsplit
-import contextlib
 
 from voxbox.brain.trips_commands import TripsCommands
+from voxbox.brain.trips_origin import TripsOrigin
 
 
-class Trips(TripsCommands):
+class Trips(TripsOrigin, TripsCommands):
     ALERT_SLACK_MIN = 2.0
 
     def __init__(self):
@@ -33,39 +33,9 @@ class Trips(TripsCommands):
         self.active = None
         self.transit_legs = []
         self.transit_stops = []
+        self.stops_exposed = False
         self.stop_watch = None
         self.fresh.clear()
-
-    def update(self, data):
-        values = [data.get(k) for k in ("lat", "lon", "accuracy_m", "ts_ms")]
-        if any(type(x) not in (float, int) for x in values):
-            return False
-        lat, lon, accuracy, stamp = values
-        if not (
-            -90 <= lat <= 90
-            and -180 <= lon <= 180
-            and (lat or lon)
-            and 0 <= accuracy <= 150
-            and -30000 <= time.time() * 1000 - stamp <= 120000
-        ):
-            return False
-        if self.fix and stamp < self.fix[1]:
-            return False
-        self.fix = (f"{lat:.6f},{lon:.6f}", stamp, accuracy)
-        self.fresh.set()
-        return True
-
-    async def origin(self, *, refresh=False):
-        if self.fix and time.time() * 1000 - self.fix[1] < 30000 and not refresh:
-            return self.fix[0]
-        if self.request:
-            self.fresh.clear()
-            if await self.request():
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self.fresh.wait(), 1.5)
-        if self.fix and time.time() * 1000 - self.fix[1] <= 120000:
-            return self.fix[0]
-        return None
 
     def remember(self, destination, result):
         self.deadline_until = 0
@@ -115,7 +85,8 @@ class Trips(TripsCommands):
         if "feasible" not in state or "arrive_by" not in state:
             return
         now = time.monotonic()
-        if self.active is None or now > self.active["expiry"]:
+        fresh = self.active is None or now > self.active["expiry"]
+        if fresh:
             self.active = {
                 "destination": state.get("destination") or self.label or destination,
                 "arrive_by": state.get("arrive_by"),
@@ -125,13 +96,25 @@ class Trips(TripsCommands):
                 "feasible": bool(state.get("feasible")),
                 "slack": state.get("slack_min"),
                 "warned": False,
+                "hours_warned": False,
+                "seen_disruptions": [],
+                "disruptions": [],
+                "closes_at": None,
             }
         else:
             self.active["feasible"] = bool(state.get("feasible"))
             self.active["slack"] = state.get("slack_min")
             self.active["expiry"] = now + 7200
+        if "disruptions" in state:
+            current = [str(d).strip() for d in (state.get("disruptions") or []) if str(d).strip()]
+            self.active["disruptions"] = current[:2]
+            seen = self.active.setdefault("seen_disruptions", [])
+            seen.extend(d for d in current[:2] if d not in seen)
+        if "closes_at" in state:
+            self.active["closes_at"] = state.get("closes_at")
         self.transit_legs = list(state.get("legs") or [])
         self.transit_stops = list(state.get("stops") or [])
+        self.stops_exposed = bool(state.get("stops_exposed", bool(self.transit_stops)))
 
     def active_journey(self):
         if self.active and time.monotonic() > self.active["expiry"]:
@@ -148,6 +131,13 @@ class Trips(TripsCommands):
         state = getattr(result, "state", None)
         if not isinstance(state, dict) or "feasible" not in state:
             return None
+        alert = self._feasibility_alert(active, state)
+        new_disruptions = self._refresh_journey_state(active, state)
+        if alert is None:
+            alert = self._journey_alert(active, state, new_disruptions)
+        return alert
+
+    def _feasibility_alert(self, active, state):
         new_feasible = bool(state.get("feasible"))
         new_slack = state.get("slack_min")
         alert = None
@@ -162,6 +152,44 @@ class Trips(TripsCommands):
         active["slack"] = new_slack
         return alert
 
+    def _refresh_journey_state(self, active, state):
+        active.setdefault("hours_warned", False)
+        seen = active.setdefault("seen_disruptions", [])
+        if "disruptions" in state:
+            current = [
+                str(d).strip()
+                for d in (state.get("disruptions") or [])
+                if str(d).strip()
+            ]
+        else:
+            current = list(active.get("disruptions") or [])
+        new_disruptions = [d for d in current if d not in seen]
+        active["disruptions"] = current[:2]
+        if "closes_at" in state:
+            active["closes_at"] = state.get("closes_at")
+        if "stops" in state:
+            self.transit_stops = list(state.get("stops") or [])
+        if "stops_exposed" in state:
+            self.stops_exposed = bool(state.get("stops_exposed"))
+        elif "stops" in state:
+            self.stops_exposed = bool(self.transit_stops)
+        if not self.stops_exposed and self.stop_watch:
+            self.stop_watch = None
+        seen.extend(new_disruptions)
+        return new_disruptions
+
+    def _journey_alert(self, active, state, new_disruptions):
+        if (state.get("hours_known") and state.get("open_at_arrival") is False
+                and not active.get("hours_warned")):
+            active["hours_warned"] = True
+            closes = state.get("closes_at") or active.get("closes_at")
+            if closes:
+                return f"heads up — {active['destination']} closes at {closes} before you arrive."
+            return f"heads up — {active['destination']} will be closed when you arrive."
+        if new_disruptions:
+            return f"heads up — {new_disruptions[0]} affects your journey to {active['destination']}."
+        return None
+
     def _fix_reliable(self):
         if not self.fix:
             return False
@@ -174,7 +202,7 @@ class Trips(TripsCommands):
         active = self.active_journey()
         if not active or active.get("mode") != "transit":
             return False
-        if len(self.transit_stops) < 3:
+        if not self.stops_exposed or len(self.transit_stops) < 3:
             return False
         return self._fix_reliable()
 

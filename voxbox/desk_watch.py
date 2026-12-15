@@ -14,6 +14,32 @@ class DeskWatch:
             return False
         return await self.gateway.send_json(self.session, {"type": "location_request"})
 
+    async def _poll_active(self, host, origin):
+        active = self.trips.active_journey()
+        fix = self.trips.fresh_fix(30000)
+        if not (
+            active
+            and origin
+            and fix
+            and fix[2] <= 150
+            and host.has_tool("leave_by")
+        ):
+            return None
+        async with asyncio.timeout(8):
+            result = await host.call_tool(
+                "leave_by",
+                {
+                    "destination": active["destination"],
+                    "arrive_by": active["arrive_by"],
+                    "origin": origin,
+                    "refresh": True,
+                },
+            )
+        message = self.trips.recompute_alert(result, time.monotonic())
+        if message:
+            self.alerts[f"trip-warning:{time.time_ns()}"] = message
+        return message
+
     async def _watch(self, host):
         last_recompute = 0.0
         while self.session and (
@@ -24,8 +50,8 @@ class DeskWatch:
                 break
             dest = self.trips.watch
             try:
-                origin = await self.trips.origin(refresh=True)
-                fix = self.trips.fix
+                origin = await self.trips.origin_live()
+                fix = self.trips.fresh_fix(30000)
                 if (
                     dest
                     and origin
@@ -45,27 +71,13 @@ class DeskWatch:
                         and (message := self.trips.check(distance, fix[1]))
                     ):
                         self.alerts[f"trip:{time.time_ns()}"] = message
-                active = self.trips.active_journey()
                 if (
-                    active
-                    and origin
-                    and fix
-                    and fix[2] <= 150
+                    origin
+                    and self.trips.active_journey()
                     and time.monotonic() - last_recompute >= 30
-                    and host.has_tool("leave_by")
                 ):
                     last_recompute = time.monotonic()
-                    async with asyncio.timeout(8):
-                        result = await host.call_tool(
-                            "leave_by",
-                            {
-                                "destination": active["destination"],
-                                "arrive_by": active["arrive_by"],
-                                "origin": origin,
-                            },
-                        )
-                    if message := self.trips.recompute_alert(result, time.monotonic()):
-                        self.alerts[f"trip-warning:{time.time_ns()}"] = message
+                    await self._poll_active(host, origin)
             except (TimeoutError, OSError, ValueError, RuntimeError):
                 self.trips.near = False
             await asyncio.sleep(20)
