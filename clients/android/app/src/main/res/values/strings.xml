@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Voxbox</string>
+    <string name="notif_channel_name">Voxbox Voice</string>
+    <string name="notif_channel_desc">Active full-duplex voice session</string>
+    <string name="deadline_channel_name">Voxbox Deadlines</string>
+    <string name="deadline_channel_desc">Local timers, alarms and reminders mirrored from the server</string>
+</resources>

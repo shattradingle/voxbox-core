@@ -1,106 +1,129 @@
-# voxbox-core (silent public core)
+# Voxbox
 
-A standalone, **text-only** core distilled from the Voxbox assistant prototype:
-typed priority frames, cancellation, durable idempotency, an MCP safety gate
-with TOCTOU approval tokens and a signed Ed25519 audit ledger, safe markdown
-memory files with prompt-injection quarantine, and deterministic text intents.
-It is deliberately **silent**: no microphone, speaker, TTS/STT model, audio
-device, WebSocket server, daemon, phone client, or LLM/network call.
+A voice assistant for Linux with local speech recognition, speech synthesis and interruption handling. Connect through the terminal, web interface or Android client. The daemon runs on CPU. Configure a model provider for conversational replies or use the built-in commands.
 
-## Run
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Clients["Clients (CLI / Web HUD / Android APK)"]
+    AudioIn["Mic / Earbud Tap + AEC3"]
+    AudioOut["Streaming Audio Playback (Instant Flush)"]
+    Cards["Rich Cards & 1-Tap Approvals"]
+  end
+
+  subgraph Core["voxbox Daemon (<= 650 MB Warm RSS)"]
+    WS["WSS Gateway (TOFU SHA-256 Pinning) / Optional WebRTC"]
+    Front["Audio Frontend: Alkove Focus+Cue+Timbre (Silero v4 fallback)"]
+    Turn["Turn Detection: SmartTurn v3.2 + Transcript Echo Gate"]
+    STT["Streaming STT: Moonshine / Zipformer / Parakeet / HTTP Whisper"]
+    Bus["Priority Frame Bus (SYSTEM=10 / CONTROL=5 / DATA=1) + DashBus"]
+    T0["Tier 0: 0 ms Deterministic (time, timers, repeat, wdym, quick-geo)"]
+    T1["Tier 1: Fast Streaming LLM (enable_thinking=false, read-only guard)"]
+    T2["Tier 2: Async Deep Agent (1200 ms FillerBank + AbortSignal)"]
+    TTS["Streaming TTS: Pocket-TTS / Piper / Kokoro-ONNX"]
+    Mem["Memory: Single-Writer SQLite FTS5 + Subprocess sqlite-vec + Dreaming"]
+    MCP["MCP v2 Host + TOCTOU SHA-256 Safety Gate + Ed25519 Audit"]
+  end
+
+  subgraph Extensions["Built-in & Private Overlay MCPs"]
+    BuiltIn["Built-in: timers, web_search, safe_shell, notes, geo_interface"]
+    Overlay["Optional Private Overlay (VOXBOX_OVERLAY_DIR)"]
+  end
+
+  AudioIn --> WS --> Front --> Turn --> STT --> Bus
+  Bus --> T0 --> TTS
+  Bus --> T1 --> TTS
+  Bus --> T2 --> MCP
+  T1 --> MCP
+  Bus <--> Mem
+  TTS --> WS --> AudioOut
+  Bus -. "CardFrame" .-> Cards
+  MCP --> BuiltIn
+  MCP -. "config-mounted" .-> Overlay
+```
+
+## Measured CPU Benchmarks
+
+Measured on a Ryzen 5 5600 CPU-only Linux host (16 GiB RAM) using `voxbox bench`. Full raw data lives in [`bench/RESULTS.md`](bench/RESULTS.md) and [`docs/benchmarks.md`](docs/benchmarks.md).
+
+### Combined Warm Stacks (Target: `<= 650 MB` RSS)
+
+| Stack Combo | Warm RSS (MB) | `<= 650 MB` Budget | Turn p50 (ms) |
+|---|---:|:---:|---:|
+| `Silero v4 + SmartTurn v3.2 + Zipformer + Piper` | 377.28 | PASS | 319.59 |
+| `Silero v4 + SmartTurn v3.2 + Moonshine Small + Piper` | 594.86 | PASS | 387.24 |
+| `Alkove Focus/Cue + SmartTurn v3.2 + Moonshine Small + Piper` | 636.18 | PASS | 778.45 |
+| `Silero v4 + SmartTurn v3.2 + Moonshine Small + Pocket-TTS 18M` | 1029.06 | FAIL (RAM) | 376.58 |
+
+### Selected Individual Components & M1 Live Checks (CPU)
+
+| Component / Check | Measured (Live) | Warm RSS (MB) | Notes |
+|---|---:|---:|---|
+| `InterruptionFrame` -> `AbortSignal.any()` | 0.015 ms p50 / 0.022 ms p95 | - | Budget `< 10 ms` |
+| `alkove_focus_cue` (`two_speaker_mixed.wav`) | -51.83 dB bystander, 383.2 ms turn close | 76.14 | `0` bystander VAD frames |
+| `silero_vad` | 20.40 ms p50 (RTF 0.0037) | 77.74 | Fallback VAD |
+| `smart_turn_v3_2` | 77.70 ms p50 (RTF 0.0258) | 130.02 | `comp=0.9768, inc=0.0270` |
+| `moonshine_tiny` | 55.3 ms short / 166.69 ms p50 | 133.22 | Fast streaming CPU STT |
+| `moonshine_small` | 401.89 ms p50 (RTF 0.0733) | 160.67 | Higher-accuracy CPU STT |
+| `streaming_en_zipformer` | 251.44 ms p50 (RTF 0.0455) | 187.86 | Lean local streaming STT |
+| `piper_en_gb` | 101.35 ms p50 (TTFA 101.29 ms) | 250.35 | Default low-RAM TTS |
+| `pocket_tts_english_18m` | 36.11 ms warm TTFA on `"got it"` | 552.25 | Opt-in `--extra pocket` |
+
+## Install
+
+Requires Python `3.12` or `3.13` and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-voxbox-core-demo             # offline demo (no audio, network, or LLM)
-python -m voxbox_core.demo --json
-python -m pytest -q
+git clone https://github.com/shattradingle/voxbox-core.git && cd voxbox-core && uv sync --extra piper --extra dev
 ```
 
-Demo output shape:
+Optional extras: `--extra pocket` (pulls CPU-only PyTorch via the explicit `pytorch-cpu` index), `--extra kokoro`, `--extra webrtc`, `--extra livekit`.
 
-```text
-voxbox-core silent demo (no microphone, speaker, network, or LLM)
-  memory   : clean=TRUST_AUTO poisoned=TRUST_UNTRUSTED added=True duplicate_rejected=True
-  safety   : read='memory_search result' blocked_without_token=True audit_entries=4 chain=True
-  protocol : drain=['CardFrame', 'TextFrame'] idempotent_replay=True
-  intents  : 'what time is it'->time, 'set a timer for 5 minutes'->timer_set, ...
+### Daily CLI Commands
+
+```bash
+# Check RAM headroom, ports, models, overlay, and configured providers
+uv run python -m voxbox.cli doctor
+
+# Verify/download registered models (CRC32C checked) and start the daemon (default 127.0.0.1:8798)
+uv run python -m voxbox.cli up
+
+# Interactive local console TUI with live per-turn latency HUD
+uv run python -m voxbox.cli console
+
+# Generate a TOFU SHA-256 pairing URI / QR payload for the Android or Web client
+uv run python -m voxbox.cli pair --host my-box.ts.net --port 8798
+
+# Re-run the CPU benchmark suite on your own machine
+uv run python -m voxbox.cli bench --quick --offline
 ```
 
-## What is in the core
+### Running Under systemd (Linux)
 
-- **`protocol/`** — `FrameBus` priority queue (system > control > data),
-  `AbortSignal` fan-out, `DashBus` non-blocking card broadcast with slow
-  subscriber isolation, and `PersistentIdempotencyLedger` (SQLite, TTL,
-  bounded size).
-- **`mcp/`** — `SafetyGate` policies (`read_only` / `write` / `destructive`),
-  speculative-write blocking, structured post-mutation state requirement,
-  single-use single-bound SHA-256 approval tokens, and append-only
-  Ed25519-signed hash-chained audit ledger.
-- **`memory/`** — safe `USER.md` / `MEMORY.md` / `LIFE_NOW.md` loader and
-  append-only de-duplicating writer (symlink, traversal, case-collision, and
-  no-follow guards) plus `InjectionScanner` for prompt-injection, zero-width,
-  bidi-override, and untrusted-source quarantine.
-- **`silent.py`** — deterministic text intent parser (`time`, `date`, `timer_*`,
-  `alarm_*`, `how_far`, `route`, `transit`, `stop`, `repeat`, `details`) built
-  from pure regex patterns; anything else returns `general`.
-- **`demo.py`** — runs all of the above in a temp directory and prints a
-  summary; tests cover every path.
+A user unit file is included at [`systemd/voxbox.service`](systemd/voxbox.service) with `MemoryLow=768M` and `OOMScoreAdjust=-200` to keep warm speech weights from paging to swap:
 
-## Design choices
+```bash
+uv tool install ".[piper]"
+mkdir -p ~/.config/systemd/user
+cp systemd/voxbox.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now voxbox.service
+```
 
-- **No audio stack at all:** audio frame types remain in the protocol schema for
-  compatibility, but no audio backend, model loader, playback, capture, or
-  network transport is bundled or imported by the demo/tests.
-- **Approval binds exact call parameters:** the approval token hashes tool name,
-  params, cwd, and argv; tampering, expiry, and replay are rejected.
-- **Write tools must report post-mutation state:** trivial `{"ok": true}`
-  returns are rejected so callers cannot mistake an acknowledgement for a
-  verified state change.
-- **External content is untrusted:** non-user/system sources are quarantined by
-  default, and known injection strings are quarantined even from the user.
-- **Stdlib + cryptography only:** no framework, no vector DB, no model runtime.
-  Async frame tests are deterministic and sub-second.
+## Private tools
 
-## Failures and limitations
+`voxbox` never embeds personal APIs, local paths, or private prompts in the main repository. Point `VOXBOX_OVERLAY_DIR` (or `ZERO_OVERLAY_DIR`) at a private directory outside the repo containing `config.yaml`, `persona/`, and custom stdio/HTTP MCP servers. When unset, `voxbox` runs with its built-in public MCP packs only.
 
-- **This is a slice, not the full assistant.** The original voice/audio
-  pipeline, STT/TTS, LiveKit/WebRTC transport, Android/web clients, SQLite
-  vector search, MCP host/tool execution, live streaming router, and private
-  overlays are intentionally absent. Nothing here claims voice latency or live
-  assistant performance.
-- **Intent patterns are narrow and English-only**, match anchored short
-  phrases, and return `general` for anything else; they are not an LLM router.
-- **Injection scanning is regex/heuristic**, not a complete safety boundary;
-  novel obfuscations can pass and legitimate text can be quarantined.
-- **Memory files are plain markdown** with no encryption at rest; protect the
-  directory with OS permissions.
-- **Audit key management is local file based** (or generated in memory if no
-  key path is given); key rotation, remote anchoring, and multi-writer locking
-  across processes are out of scope.
-- **Idempotency ledger** is single-host SQLite with WAL and bounded eviction;
-  clock skew and TTL semantics are local-clock assumptions.
-- **Demo uses temp directories** and prints hashes/counts; it makes no network
-  request and does not persist anything outside the temp dir.
+## Documentation
 
-## Tests
-
-`python -m pytest -q` runs 53 tests offline (<1 s): frame priorities and
-interruption flush, abort propagation, DashBus isolation, MCP policy/post-state/
-TOCTOU/expiry/replay/Ed25519 tamper detection, memory file symlink/traversal/
-case-collision/append dedupe/LIFE_NOW decay, scanner trust/origin/injection
-cases, idempotency TTL/eviction/reopen, intent parser, and the CLI demo.
-
-## Human vs AI contribution
-
-- **Human (original author):** assistant product concept, safety-first MCP
-  design, memory provenance/injection rules, and latency/priority bus aims.
-- **AI-assisted:** implementation and refactoring of the core modules, test
-  suite, text-only subset selection, demo, packaging, and this README. The
-  export was curated and verified by an AI coding agent; no independent human
-  review of this edition is claimed.
+- [Architecture Overview](docs/architecture.md)
+- [Writing MCP Plugins & `geo_interface`](docs/mcp-plugins.md)
+- [Android & Web Pairing (TOFU WSS)](docs/android-pairing.md)
+- [Benchmarks & Reproduction](docs/benchmarks.md)
+- [60-Second Demo Walkthrough](docs/demo-script-60s.md)
+- [Contributing Guide](CONTRIBUTING.md) & [Coding-Agent Guide](AGENTS.md)
 
 ## License
 
-MIT — see `LICENSE`. Dependencies: cryptography (Apache-2.0/BSD) runtime; pytest
-and pytest-asyncio (MIT/Apache-2.0) dev only.
+MIT — see [`LICENSE`](LICENSE).

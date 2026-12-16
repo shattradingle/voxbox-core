@@ -1,30 +1,83 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
 
 [project]
-name = "voxbox-core"
+name = "voxbox"
 version = "0.1.0"
-description = "Silent, text-only assistant core: frame protocol, safety gate, memory files, and intent parsing"
+description = "CPU-first, full-duplex, IRL-ready personal AI voice assistant"
 readme = "README.md"
-requires-python = ">=3.11"
-dependencies = ["cryptography>=43.0.0"]
 license = { text = "MIT" }
-
-[project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "alkove>=0.6.1,<0.7",
+    "moonshine-voice>=0.1.6,<0.2",
+    "onnxruntime>=1.20.1",
+    "sherpa-onnx>=1.12.0",
+    "sqlite-vec>=0.1.9,<0.2",
+    "mcp>=2.3.0,<3.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.6.0",
+    "pyyaml>=6.0",
+    "httpx>=0.28.0",
+    "numpy>=2.0.2,<3.0",
+    "scipy>=1.14.0",
+    "google-crc32c>=1.6.0",
+    "cryptography>=43.0.0",
+]
 
 [project.scripts]
-voxbox-core-demo = "voxbox_core.demo:main"
+voxbox = "voxbox.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[project.optional-dependencies]
+pocket = [
+    "pocket-tts>=4.0.1,<5.0",
+    "torch>=2.5.0",
+]
+kokoro = [
+    "kokoro-onnx>=0.6.1,<0.7",
+]
+piper = [
+    "piper-tts>=1.9.1,<2.0",
+]
+webrtc = [
+    "aiortc>=1.17.2,<2.0",
+]
+livekit = [
+    "livekit-agents>=1.9.2,<2.0",
+    "livekit>=1.0.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["voxbox"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+torchaudio = [{ index = "pytorch-cpu" }]
+torchvision = [{ index = "pytorch-cpu" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["."]
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "B", "BLE", "C901", "SIM", "ARG", "ERA", "UP"]
+ignore = ["E501"]

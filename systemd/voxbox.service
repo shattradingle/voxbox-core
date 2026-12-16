@@ -1,0 +1,27 @@
+[Unit]
+Description=voxbox CPU-first full-duplex personal voice assistant daemon
+Documentation=https://github.com/shattradingle/voxbox-core
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/voxbox/env
+Environment=VOXBOX_HOST=127.0.0.1
+Environment=VOXBOX_PORT=8798
+ExecStart=%h/.local/bin/voxbox up
+Restart=on-failure
+RestartSec=3
+
+# Keep warm voice weights resident in RAM and avoid swap thrash
+MemoryLow=768M
+OOMScoreAdjust=-200
+
+# Basic user-service hardening
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

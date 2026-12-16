@@ -7,8 +7,8 @@ import time
 
 import pytest
 
-from voxbox_core.protocol.bus import AbortSignal, DashBus, FrameBus
-from voxbox_core.protocol.frames import (
+from voxbox.protocol.bus import AbortSignal, DashBus, FrameBus
+from voxbox.protocol.frames import (
     CONTROL_PRIORITY,
     DATA_PRIORITY,
     SYSTEM_PRIORITY,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from voxbox_core.memory.scanner import (
+from voxbox.memory.scanner import (
     TRUST_AUTO,
     TRUST_UNTRUSTED,
     InjectionScanner,

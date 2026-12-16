@@ -11,3 +11,11 @@ dist/
 *.sqlite*
 *.db
 .coverage
+
+build/
+.venv/
+*.db*
+*.pem
+node_modules/
+.env*
+.gradle/

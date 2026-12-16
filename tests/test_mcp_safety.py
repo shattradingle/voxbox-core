@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from voxbox_core.mcp.safety import (
+from voxbox.mcp.safety import (
     ApprovalGate,
     ApprovalRequiredError,
     ApprovalVerificationError,

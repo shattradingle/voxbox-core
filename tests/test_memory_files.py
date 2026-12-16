@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from voxbox_core.memory.files import (
+from voxbox.memory.files import (
     LIFE_NOW_BUCKETS,
     LifeNowModel,
     MarkdownMemoryLoader,
