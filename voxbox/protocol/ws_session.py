@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio
 from fastapi import WebSocket, WebSocketDisconnect
 
 from voxbox.protocol.ws_tls import (
@@ -374,9 +375,10 @@ async def handle_ws_connection(gateway: WSGateway, websocket: WebSocket) -> None
     except WebSocketDisconnect as exc:
         logger.debug("Session %s disconnected (code=%s)", session.session_id, exc.code)
     finally:
-        heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat_task
-        was_registered = gateway._sessions.pop(session.session_id, None) is not None
-        if was_registered and gateway.handlers.on_session_close is not None:
-            await gateway.handlers.on_session_close(session.session_id)
+        with anyio.CancelScope(shield=True):
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
+            was_registered = gateway._sessions.pop(session.session_id, None) is not None
+            if was_registered and gateway.handlers.on_session_close is not None:
+                await gateway.handlers.on_session_close(session.session_id)
