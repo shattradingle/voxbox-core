@@ -198,6 +198,7 @@ def test_thread_persistence_and_forget(tmp_path, monkeypatch):
         _receive(ws, "hello")
         ws.send_json({"type": "text", "text": "hello world", "client_msg_id": "c1"})
         assert _wait(lambda: bool(daemon.desk.history_snapshot(2)))
+        _settle(ws)
     with TestClient(daemon.create_app()) as client:
         local = lambda text: client.portal.call(daemon.desk.local, text)  # noqa: E731
         assert "hello world" in (local("what were we talking about") or "")
@@ -218,6 +219,7 @@ def test_thread_persistence_and_forget(tmp_path, monkeypatch):
             ws2.send_json({"type": "text", "text": "continue", "client_msg_id": "c2"})
             assert _wait(lambda: bool(restarted_seen))
             assert any("hello world" in str(item) for item in restarted_seen[0])
+            _settle(ws2)
         cleared = client.portal.call(daemon.desk.local, "forget this conversation") or ""
         assert "cleared" in cleared.lower()
         assert daemon.desk.history_snapshot() == []
