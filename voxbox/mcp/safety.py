@@ -142,7 +142,7 @@ def coerce_readonly_result(raw: Any, tool_name: str) -> ToolResult:
 
 
 class SafetyGate:
-    """Central MCP call enforcer: speculative guard, TOCTOU approval, post-mutation check, audit."""
+    """Central MCP call enforcer: speculative guard, argument-hash approval, post-mutation check, local audit log."""
 
     def __init__(
         self,

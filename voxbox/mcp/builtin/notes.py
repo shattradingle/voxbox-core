@@ -137,7 +137,7 @@ def create_notes_server(store: NoteStore | None = None, root_dir: Path | None = 
 
     @srv.tool(annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=True))
     def delete_note(note_id: str) -> dict[str, Any]:
-        """Delete a note by id (destructive: requires TOCTOU approval)."""
+        """Delete a note by id (destructive: requires in-process argument-hash approval)."""
         return note_store.delete_note(note_id)
 
     return srv

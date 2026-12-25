@@ -1,6 +1,6 @@
 [Unit]
 Description=voxbox CPU-first full-duplex personal voice assistant daemon
-Documentation=https://github.com/voxbox-ai/voxbox
+Documentation=https://github.com/shattradingle/voxbox-core
 After=network-online.target sound.target
 Wants=network-online.target
 

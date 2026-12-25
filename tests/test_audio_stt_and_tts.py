@@ -45,7 +45,7 @@ def _find_optional_model(rel_candidates: list[str]) -> Path | None:
             for part in raw.split(os.pathsep):
                 if part.strip():
                     roots.append(Path(part.strip()).expanduser())
-    roots.append(Path("~/.local/share/voxbox/models"))
+    roots.append(Path.home() / ".local" / "share" / "voxbox" / "models")
     for root in roots:
         for rel in rel_candidates:
             cand = root / rel

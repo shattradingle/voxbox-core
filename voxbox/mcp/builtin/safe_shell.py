@@ -1,4 +1,4 @@
-"""Built-in MCP server for allowlisted read-only commands and TOCTOU-gated shell execution."""
+"""Built-in MCP server for allowlisted read-only commands and approval-gated shell execution."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def _exec_argv(argv: list[str], cwd: str | None, timeout_s: float) -> dict[str, 
 
 
 def create_safe_shell_server() -> MCPServer:
-    """Create the built-in safe shell MCPServer (read-only allowlist + TOCTOU-gated exec)."""
+    """Create the built-in safe shell MCPServer (read-only allowlist + approval-gated exec)."""
     srv = MCPServer("voxbox-safe-shell")
 
     @srv.tool(annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False))
@@ -91,7 +91,7 @@ def create_safe_shell_server() -> MCPServer:
     def run_shell_command(
         argv: list[str], cwd: str | None = None, timeout_s: float = 15.0
     ) -> dict[str, Any]:
-        """Run a general command via argv (shell=False). Destructive: requires TOCTOU approval."""
+        """Run a general command via argv (shell=False). Destructive: requires argument-hash approval."""
         return _exec_argv(argv, cwd, timeout_s)
 
     return srv

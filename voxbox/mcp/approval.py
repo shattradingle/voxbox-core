@@ -1,4 +1,9 @@
-"""SHA-256 TOCTOU approval tokens and single-use verification gate."""
+"""In-process SHA-256 argument-hash approval tokens and single-use verification gate.
+
+Note: This gate verifies that the arguments passed to a tool call inside this
+Python process match the exact payload approved by the user. It does not guard
+against OS-level filesystem races outside the process.
+"""
 
 from __future__ import annotations
 
@@ -33,12 +38,12 @@ class ApprovalRequiredError(PermissionError):
         self.cwd = cwd
         self.argv = list(argv) if argv is not None else None
         super().__init__(
-            f"Approval required for destructive tool '{tool_name}' (toctou={params_hash[:12]})"
+            f"Approval required for destructive tool '{tool_name}' (params_hash={params_hash[:12]})"
         )
 
 
 class ApprovalVerificationError(PermissionError):
-    """Raised when an ApprovalToken fails TOCTOU, expiry, or single-use verification."""
+    """Raised when an ApprovalToken fails argument-hash, expiry, or single-use verification."""
 
 
 def compute_toctou_hash(
@@ -48,7 +53,7 @@ def compute_toctou_hash(
     cwd: str | None = None,
     argv: Sequence[str] | None = None,
 ) -> str:
-    """Compute SHA-256 binding over tool name, canonical params, cwd, and argv."""
+    """Compute an in-process SHA-256 binding over tool name, canonical params, cwd, and argv."""
     binding = {
         "tool": tool_name,
         "params": params,
@@ -60,7 +65,7 @@ def compute_toctou_hash(
 
 @dataclass(frozen=True, slots=True)
 class ApprovalToken:
-    """Single-use SHA-256 TOCTOU approval token bound to exact call parameters."""
+    """Single-use in-process SHA-256 approval token bound to exact call parameters."""
 
     sha256_params_cwd_argv: str
     expires_at: float
@@ -71,7 +76,7 @@ class ApprovalToken:
 
 
 class ApprovalGate:
-    """Issues, verifies, and consumes single-use TOCTOU ApprovalTokens."""
+    """Issues, verifies, and consumes single-use in-process argument-hash ApprovalTokens."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -117,7 +122,7 @@ class ApprovalGate:
         expected = compute_toctou_hash(tool_name, params, cwd=cwd, argv=argv)
         if not hmac.compare_digest(token.sha256_params_cwd_argv, expected):
             raise ApprovalVerificationError(
-                f"TOCTOU mismatch for tool '{tool_name}': parameters, cwd, or argv changed"
+                f"Argument-hash mismatch for tool '{tool_name}': parameters, cwd, or argv changed"
             )
 
         with self._lock:

@@ -1,4 +1,4 @@
-"""TDD tests for voxbox.mcp.safety: post-mutation state, speculative guard, TOCTOU, Ed25519 audit."""
+"""TDD tests for voxbox.mcp.safety: post-mutation state, speculative guard, argument-hash approval, local audit log."""
 
 from __future__ import annotations
 
@@ -142,7 +142,7 @@ async def test_toctou_approval_tamper_replay_and_expiry_rejected() -> None:
 
     # Issue valid token, then tamper argv -> rejected
     tok_tamper = approval_gate.issue_token("run_shell_command", params, cwd=cwd, argv=argv)
-    with pytest.raises(ApprovalVerificationError, match="TOCTOU"):
+    with pytest.raises(ApprovalVerificationError, match="Argument-hash mismatch"):
         await gate.execute_call(
             "run_shell_command",
             {"argv": ["echo", "evil"]},
@@ -154,7 +154,7 @@ async def test_toctou_approval_tamper_replay_and_expiry_rejected() -> None:
     assert exec_calls == 0
 
     # Tamper cwd -> rejected
-    with pytest.raises(ApprovalVerificationError, match="TOCTOU"):
+    with pytest.raises(ApprovalVerificationError, match="Argument-hash mismatch"):
         await gate.execute_call(
             "run_shell_command",
             params,

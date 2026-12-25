@@ -4,7 +4,7 @@
 
 ## 1. Generate a Pairing Payload
 
-Run `voxbox pair` on the host running the daemon (for example using your MagicDNS / Tailscale hostname or LAN IP):
+Run `voxbox pair` on the host running the daemon (for example using your LAN hostname or `127.0.0.1`):
 
 ```bash
 uv run python -m voxbox.cli pair --host example.local --port 8798

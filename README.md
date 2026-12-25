@@ -1,132 +1,90 @@
-# voxbox
+# voxbox-core
 
-CPU-first, full-duplex personal AI voice assistant written in Python 3.13. Runs on a regular desktop or small home server without a CUDA GPU, stays under 650 MB warm RSS, handles noisy streets and speaker echo without headphones, and separates the open-source core from private personal tools via MCP.
+[![CI](https://github.com/shattradingle/voxbox-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shattradingle/voxbox-core/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Why voxbox exists
+CPU-only, full-duplex personal AI voice assistant written in Python 3.12–3.13. Runs on an ordinary desktop or home server with zero CUDA GPU, stays within `377–636 MB` warm RSS on the default ONNX stack, and separates the public core from private personal tools via MCP v2 overlays.
 
-Most open-source voice assistants either need a 16–24 GB NVIDIA GPU or string together half a dozen services that swap out to disk and stutter on barge-in. `voxbox` runs a single Python daemon with local ONNX/CPU speech models, a typed priority frame bus for fast interruption, a 3-tier brain (0 ms deterministic intents, fast streaming LLM, async tool agent), single-writer SQLite memory, and an MCP v2 plugin host.
+![voxbox-core architecture](docs/media/architecture.png)
 
-## Architecture
+## Architecture Highlights
 
-```mermaid
-flowchart LR
-  subgraph Clients["Clients (CLI / Web HUD / Android APK)"]
-    AudioIn["Mic / Earbud Tap + AEC3"]
-    AudioOut["Streaming Audio Playback (Instant Flush)"]
-    Cards["Rich Cards & 1-Tap Approvals"]
-  end
+- **CPU-only full-duplex voice pipeline (`voxbox/audio/`):** Local VAD (`Silero v4` or `Alkove Focus/Cue`), acoustic end-of-turn detection (`SmartTurn v3.2` ONNX with pure-NumPy 80-bin Whisper log-Mel input), transcript echo gating (`echo.py`), streaming ONNX STT (`Zipformer` / `Moonshine Small`), and streaming ONNX TTS (`Piper` default, `Kokoro-ONNX`, or opt-in `Pocket-TTS`).
+- **Priority frame bus & three-tier brain (`voxbox/protocol/`, `voxbox/brain/`):** `FrameBus` preempts queued audio/text frames with `InterruptionFrame` (`SYSTEM_PRIORITY=10`) and cancels in-flight streams via `AbortSignal`, while rich cards travel out-of-band on `DashBus`. Tier 0 handles deterministic local commands; Tier 1 runs fast streaming LLM turns with read-only speculative guards; Tier 2 runs async multi-step tool loops.
+- **Single-writer SQLite FTS5 + subprocess `sqlite-vec` (`voxbox/memory/`):** A dedicated single-writer thread commits up to `64` queued operations per `BEGIN IMMEDIATE` micro-batch and runs periodic `TRUNCATE -> PASSIVE` WAL checkpoints capped at `64 MiB` (`journal_size_limit`). Vector similarity runs inside a fault-isolated `sqlite-vec` child process with a hard `30 s` deadline kill and automatic fallback to FTS5-only retrieval so memory stalls never block live audio.
+- **MCP v2 host & overlay boundary (`voxbox/mcp/`):** Ships five built-in packs (`timers`, `web_search`, `safe_shell`, `notes`, `geo_interface`) with structured post-mutation checks, in-process SHA-256 argument-hash approvals for destructive tools, and optional external `VOXBOX_OVERLAY_DIR` mounting.
 
-  subgraph Core["voxbox Daemon (<= 650 MB Warm RSS)"]
-    WS["WSS Gateway (TOFU SHA-256 Pinning) / Optional WebRTC"]
-    Front["Audio Frontend: Alkove Focus+Cue+Timbre (Silero v4 fallback)"]
-    Turn["Turn Detection: SmartTurn v3.2 + Transcript Echo Gate"]
-    STT["Streaming STT: Moonshine / Zipformer / Parakeet / HTTP Whisper"]
-    Bus["Priority Frame Bus (SYSTEM=10 / CONTROL=5 / DATA=1) + DashBus"]
-    T0["Tier 0: 0 ms Deterministic (time, timers, repeat, wdym, quick-geo)"]
-    T1["Tier 1: Fast Streaming LLM (enable_thinking=false, read-only guard)"]
-    T2["Tier 2: Async Deep Agent (1200 ms FillerBank + AbortSignal)"]
-    TTS["Streaming TTS: Pocket-TTS / Piper / Kokoro-ONNX"]
-    Mem["Memory: Single-Writer SQLite FTS5 + Subprocess sqlite-vec + Dreaming"]
-    MCP["MCP v2 Host + TOCTOU SHA-256 Safety Gate + Ed25519 Audit"]
-  end
+## Quick Start
 
-  subgraph Extensions["Built-in & Private Overlay MCPs"]
-    BuiltIn["Built-in: timers, web_search, safe_shell, notes, geo_interface"]
-    Overlay["Optional Private Overlay (VOXBOX_OVERLAY_DIR)"]
-  end
-
-  AudioIn --> WS --> Front --> Turn --> STT --> Bus
-  Bus --> T0 --> TTS
-  Bus --> T1 --> TTS
-  Bus --> T2 --> MCP
-  T1 --> MCP
-  Bus <--> Mem
-  TTS --> WS --> AudioOut
-  Bus -. "CardFrame" .-> Cards
-  MCP --> BuiltIn
-  MCP -. "config-mounted" .-> Overlay
-```
-
-## Measured CPU Benchmarks
-
-Measured on a Ryzen 5 5600 CPU-only Linux host (16 GiB RAM) using `voxbox bench`. Full raw data lives in [`bench/RESULTS.md`](bench/RESULTS.md) and [`docs/benchmarks.md`](docs/benchmarks.md).
-
-### Combined Warm Stacks (Target: `<= 650 MB` RSS)
-
-| Stack Combo | Warm RSS (MB) | `<= 650 MB` Budget | Turn p50 (ms) |
-|---|---:|:---:|---:|
-| `Silero v4 + SmartTurn v3.2 + Zipformer + Piper` | 377.28 | PASS | 319.59 |
-| `Silero v4 + SmartTurn v3.2 + Moonshine Small + Piper` | 594.86 | PASS | 387.24 |
-| `Alkove Focus/Cue + SmartTurn v3.2 + Moonshine Small + Piper` | 636.18 | PASS | 778.45 |
-| `Silero v4 + SmartTurn v3.2 + Moonshine Small + Pocket-TTS 18M` | 1029.06 | FAIL (RAM) | 376.58 |
-
-### Selected Individual Components & M1 Live Checks (CPU)
-
-| Component / Check | Measured (Live) | Warm RSS (MB) | Notes |
-|---|---:|---:|---|
-| `InterruptionFrame` -> `AbortSignal.any()` | 0.015 ms p50 / 0.022 ms p95 | - | Budget `< 10 ms` |
-| `alkove_focus_cue` (`two_speaker_mixed.wav`) | -51.83 dB bystander, 383.2 ms turn close | 76.14 | `0` bystander VAD frames |
-| `silero_vad` | 20.40 ms p50 (RTF 0.0037) | 77.74 | Fallback VAD |
-| `smart_turn_v3_2` | 77.70 ms p50 (RTF 0.0258) | 130.02 | `comp=0.9768, inc=0.0270` |
-| `moonshine_tiny` | 55.3 ms short / 166.69 ms p50 | 133.22 | Fast streaming CPU STT |
-| `moonshine_small` | 401.89 ms p50 (RTF 0.0733) | 160.67 | Higher-accuracy CPU STT |
-| `streaming_en_zipformer` | 251.44 ms p50 (RTF 0.0455) | 187.86 | Lean local streaming STT |
-| `piper_en_gb` | 101.35 ms p50 (TTFA 101.29 ms) | 250.35 | Default low-RAM TTS |
-| `pocket_tts_english_18m` | 36.11 ms warm TTFA on `"got it"` | 552.25 | Opt-in `--extra pocket` |
-
-## One-Command Install & Quickstart
-
-Requires Python `3.12` or `3.13` and [`uv`](https://docs.astral.sh/uv/).
+Requires Python `3.12` or `3.13` and [`uv`](https://docs.astral.sh/uv/) (or `pip`).
 
 ```bash
-git clone https://github.com/voxbox-ai/voxbox.git && cd voxbox && uv sync --extra piper --extra dev
+git clone https://github.com/shattradingle/voxbox-core.git
+cd voxbox-core
+uv sync --extra piper --extra dev
 ```
 
-Optional extras: `--extra pocket` (pulls CPU-only PyTorch via the explicit `pytorch-cpu` index), `--extra kokoro`, `--extra webrtc`, `--extra livekit`.
+Verify the CLI:
 
-### Daily CLI Commands
+```text
+$ uv run python -m voxbox.cli --help
+usage: voxbox [-h] {up,console,pair,bench,doctor} ...
+
+CPU-first, full-duplex personal AI voice assistant
+
+positional arguments:
+  {up,console,pair,bench,doctor}
+    up                  Verify/download models and start daemon
+    console             Launch interactive console TUI
+    pair                Print Android/Web TOFU pairing payload
+    bench               Run reproducible CPU speech & RSS benchmarks
+    doctor              Check models, RAM, ports, overlay, and providers
+```
+
+Common commands:
 
 ```bash
-# Check RAM headroom, ports, models, overlay, and configured providers
+# Check RAM headroom, ports, models, overlay, and providers
 uv run python -m voxbox.cli doctor
 
-# Verify/download registered models (CRC32C checked) and start the daemon (default 127.0.0.1:8798)
+# Verify/download registered models (CRC32C checked) and start daemon (127.0.0.1:8798)
 uv run python -m voxbox.cli up
 
-# Interactive local console TUI with live per-turn latency HUD
+# Interactive console TUI with per-turn latency HUD
 uv run python -m voxbox.cli console
 
-# Generate a TOFU SHA-256 pairing URI / QR payload for the Android or Web client
+# Generate a TOFU SHA-256 pairing URI / QR payload for LAN or private VPN clients
 uv run python -m voxbox.cli pair --host example.local --port 8798
 
-# Re-run the CPU benchmark suite on your own machine
-uv run python -m voxbox.cli bench --quick --offline
+# Run the offline unit test suite
+uv run pytest -q
 ```
 
-### Running Under systemd (Linux)
+Linux `systemd` user unit with swap-resistance (`MemoryLow=768M`, `OOMScoreAdjust=-200`): see [`systemd/voxbox.service`](systemd/voxbox.service).
 
-A user unit file is included at [`systemd/voxbox.service`](systemd/voxbox.service) with `MemoryLow=768M` and `OOMScoreAdjust=-200` to keep warm speech weights from paging to swap:
+## Benchmarks
 
-```bash
-mkdir -p ~/.config/systemd/user
-cp systemd/voxbox.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now voxbox.service
-```
+Measured on an **AMD Ryzen 5 5600 (CPU-only, no CUDA GPU, 16 GiB RAM)** Linux host using `voxbox bench` over real 16 kHz mono WAV fixtures. Full raw measurements and reproduction steps live in [`docs/benchmarks.md`](docs/benchmarks.md) and [`bench/RESULTS.md`](bench/RESULTS.md).
 
-## Public Core vs Private Overlay
+| Combined CPU Stack | Warm RSS (MB) | `<= 650 MB` Budget | Turn p50 (ms) |
+|---|---:|:---:|---:|
+| `Silero v4 + SmartTurn v3.2 + Zipformer + Piper` | `377.28` | PASS | `319.59` |
+| `Silero v4 + SmartTurn v3.2 + Moonshine Small + Piper` | `594.86` | PASS | `387.24` |
+| `Alkove Focus/Cue + SmartTurn v3.2 + Moonshine Small + Piper` | `636.18` | PASS | `778.45` |
+| `Silero v4 + SmartTurn v3.2 + Moonshine Small + Pocket-TTS 18M` | `1029.06` | FAIL (RAM) | `376.58` |
 
-`voxbox` never embeds personal APIs, local paths, or private prompts in the main repository. Point `VOXBOX_OVERLAY_DIR` (or `ZERO_OVERLAY_DIR`) at a private directory outside the repo containing `config.yaml`, `persona/`, and custom stdio/HTTP MCP servers. When unset, `voxbox` runs with its built-in public MCP packs only.
+**Measurement caveats:** Numbers reflect warm, swap-free inference after ONNX model weights are cached locally on disk. Cold first-run latency includes model loading (`0.4–5.3 s` depending on engine), and paging model weights to swap severely degrades turn latency — use `MemoryLow=768M` on tight-RAM hosts.
 
-## Documentation
+## Known Limitations
 
-- [Architecture Overview](docs/architecture.md)
-- [Writing MCP Plugins & `geo_interface`](docs/mcp-plugins.md)
-- [Android & Web Pairing (TOFU WSS)](docs/android-pairing.md)
-- [Benchmarks & Reproduction](docs/benchmarks.md)
-- [60-Second Demo Walkthrough](docs/demo-script-60s.md)
-- [Contributing Guide](CONTRIBUTING.md) & [Coding-Agent Guide](AGENTS.md)
+- **In-process approval scope:** Destructive tool approval (`voxbox/mcp/approval.py`) binds single-use tokens to a SHA-256 hash of tool name, canonical params, `cwd`, and `argv` inside the Python daemon process. It prevents silent argument mutation between approval and dispatch in-process, but is **not** an OS-level filesystem TOCTOU defense (e.g. symlink races outside the process).
+- **Local-only execution log:** `voxbox/mcp/audit.py` writes a hash-chained JSONL execution log signed with a local host key (`0600`). Because the signing key lives on the same machine as the log, it detects accidental corruption or naive edits offline, not compromise by a host-level attacker with access to both files.
+- **CPU-only latency floor:** End-to-end local speech turns (`320–387 ms` p50 for Silero + Zipformer/Moonshine + Piper, excluding remote LLM network RTT) are slower than dedicated GPU stacks, and optional `Pocket-TTS 18M` pushes warm RSS to `~1.03 GB`.
+- **No hardware echo cancellation on raw desktop mics:** The Python daemon uses transcript-overlap echo gating (`voxbox/audio/echo.py`) rather than DSP acoustic echo cancellation. Full hardware AEC3 is only active on clients that provide it (such as the Android `AudioEngine` using `AcousticEchoCanceler`) or when using headphones.
 
-## License
+## Documentation & License
+
+- [Architecture Overview](docs/architecture.md) · [Benchmarks & Reproduction](docs/benchmarks.md) · [MCP Plugins & `geo_interface`](docs/mcp-plugins.md)
+- [Android & Web Pairing](docs/android-pairing.md) · [60-Second Demo Walkthrough](docs/demo-script-60s.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 MIT — see [`LICENSE`](LICENSE).

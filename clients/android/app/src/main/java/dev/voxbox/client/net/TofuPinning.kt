@@ -11,7 +11,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
 /**
- * SHA-256 Trust-On-First-Use (TOFU) certificate pinning for self-signed Tailscale/LAN WSS.
+ * SHA-256 Trust-On-First-Use (TOFU) certificate pinning for self-signed LAN/VPN WSS.
  */
 object TofuPinning {
 

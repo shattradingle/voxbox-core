@@ -237,10 +237,6 @@ def test_public_repo_zero_personal_strings_and_secrets() -> None:
         re.compile(r"/" + "home/[a-zA-Z0-9_-]+"),
         re.compile(r"/" + "Users/[a-zA-Z0-9_-]+"),
         re.compile(r"/" + "mnt/win"),
-        
-        
-        
-        
         re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b"),
         re.compile(r"\b192\.168\.\d+\.\d+\b"),
         re.compile(r"(?:sk-|csk-|ghp_|github_pat_|AIza|AKIA|hf_|xox[baprs]-)[A-Za-z0-9_-]{8,}"),

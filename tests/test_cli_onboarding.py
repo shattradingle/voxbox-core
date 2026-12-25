@@ -311,8 +311,8 @@ def test_public_docs_skills_and_hygiene() -> None:
     required_files = [
         "README.md",
         "CONTRIBUTING.md",
-        "AGENTS.md",
         "LICENSE",
+        "CHANGELOG.md",
         "skills/write-mcp-plugin/SKILL.md",
         "skills/add-speech-adapter/SKILL.md",
         "docs/architecture.md",
@@ -322,17 +322,18 @@ def test_public_docs_skills_and_hygiene() -> None:
         "docs/demo-script-60s.md",
         "docs/launch-drafts.md",
     ]
+    home_path_re = re.compile(r"/home/[a-z_][a-z0-9_-]*/")
     cgnat_re = re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
     for rel in required_files:
         path = REPO_ROOT / rel
         assert path.is_file() and path.stat().st_size > 100, f"missing or tiny: {rel}"
         text = path.read_text(encoding="utf-8")
-        assert "/home/example" not in text, f"home path leak in {rel}"
-        assert not cgnat_re.search(text), f"tailscale IP leak in {rel}"
+        assert not home_path_re.search(text), f"home path leak in {rel}"
+        assert not cgnat_re.search(text), f"private CGNAT IP leak in {rel}"
         if rel == "README.md":
             assert not re.search(r"\b(?:TBD|FIXME|TODO)\b", text)
             assert "377.28" in text
-            assert "mermaid" in text
+            assert "architecture.png" in text
 
 
 def test_console_subcommand_invokes_tui_hud(tmp_path: Path) -> None:

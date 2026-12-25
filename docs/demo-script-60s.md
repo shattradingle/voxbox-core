@@ -26,7 +26,7 @@ Format: **Split-screen** — left half shows the Android phone / Web HUD + termi
 - **Mid-sentence barge-in:** Speaker interrupts: *"actually keep it to one sentence."*
 - **Expected:** `InterruptionFrame` flushes audio playback in `<120 ms`, cancels in-flight stream via `AbortSignal`, prepends `[cut off after: "..."]`, and answers cleanly in one sentence.
 
-### 0:46–0:56 — Safety Gate (TOCTOU Approval Card)
+### 0:46–0:56 — Safety Gate (Argument-Hash Approval Card)
 - **Speaker:** *"send a draft reminder to my notes."*
 - **Expected:** Tool stages draft and pushes a 1-tap Approve/Deny card displaying the exact parameters and SHA-256 digest; nothing executes until tapped.
 

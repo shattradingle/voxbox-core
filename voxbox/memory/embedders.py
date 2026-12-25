@@ -92,9 +92,6 @@ class OnnxEmbedder:
     """
 
     def __init__(self, model_dir: Path | str, *, max_length: int = 256, threads: int = 2) -> None:
-        import onnxruntime as ort
-        import tokenizers
-
         root = Path(model_dir)
         tok_path = root / "tokenizer.json"
         model_path = root / "onnx" / "model.onnx"
@@ -104,6 +101,9 @@ class OnnxEmbedder:
             raise FileNotFoundError(
                 f"ONNX embedder requires tokenizer.json and model.onnx under {root}"
             )
+
+        import onnxruntime as ort
+        import tokenizers
 
         self._tokenizer = tokenizers.Tokenizer.from_file(str(tok_path))
         self._tokenizer.enable_truncation(max_length=max_length)

@@ -861,7 +861,7 @@ def test_f22_t1_systemd_unit_memory_hardening_present(voxbox_harness: VoxboxHarn
 def test_f22_t1_public_docs_license_contributing_present(voxbox_harness: VoxboxHarness) -> None:
     voxbox_harness.require_voxbox("public docs check")
     repo = voxbox_harness.workspace.repo_root
-    for rel in ("README.md", "LICENSE", "CONTRIBUTING.md", "AGENTS.md"):
+    for rel in ("README.md", "LICENSE", "CONTRIBUTING.md", "CHANGELOG.md"):
         p = repo / rel
         assert p.is_file() and p.stat().st_size > 20
     assert (repo / "docs").is_dir()

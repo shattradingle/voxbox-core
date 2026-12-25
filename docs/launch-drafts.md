@@ -39,24 +39,24 @@ Reproducible benchmark script and raw numbers are in `bench/run_bench.py` and `b
 
 **Body:**
 
-I wanted a self-hosted voice assistant I could trigger from an earbud over Tailscale without dedicating a GPU or running a heavy Node + Python multi-container stack.
+I wanted a self-hosted voice assistant I could trigger from an earbud over a private VPN or LAN without dedicating a GPU or running a heavy Node + Python multi-container stack.
 
 **voxbox** runs as one Python 3.13 user service (`systemd/voxbox.service` included with `MemoryLow=768M` and `OOMScoreAdjust=-200` so speech weights stay out of swap):
 
 - **RAM footprint:** 377–636 MB warm RSS on CPU (measured on a Ryzen 5 5600 with Silero/Alkove + SmartTurn v3.2 + Zipformer/Moonshine + Piper).
 - **Pairing & clients:** `voxbox pair` generates a TOFU SHA-256 certificate fingerprint + token URI for the Android APK and Web HUD. The Android app queues commands offline in Room (50 commands / 48 h) when you walk through a dead zone.
 - **Spoken vs visual split:** Voice replies stay to 1–3 plain sentences while routes, search results, and tool approvals appear as rich cards on the phone/browser HUD.
-- **Tool safety:** Write/mutating MCP tools must return structured post-mutation state, and destructive/external actions require a 1-tap SHA-256 TOCTOU approval before running.
+- **Tool safety:** Write/mutating MCP tools must return structured post-mutation state, and destructive/external actions require a 1-tap in-process SHA-256 argument-hash approval before running.
 - **Clean self-hosted customization:** Point `VOXBOX_OVERLAY_DIR` at your own private folder with `config.yaml` + custom MCP servers (GPS/maps, notes, notifications) without forking the core repo.
 
 Install and diagnostics:
 ```bash
-git clone https://github.com/voxbox-ai/voxbox.git && cd voxbox
+git clone https://github.com/shattradingle/voxbox-core.git && cd voxbox-core
 uv sync --extra piper --extra dev
 uv run python -m voxbox.cli doctor
 ```
 
-MIT licensed. Feedback on the systemd setup, Tailscale pairing flow, and MCP plugin ergonomics is welcome.
+MIT licensed. Feedback on the systemd setup, WSS TOFU pairing flow, and MCP plugin ergonomics is welcome.
 
 ---
 
@@ -78,6 +78,6 @@ What `voxbox` does differently:
 - **Priority frame bus + barge-in:** `InterruptionFrame` preempts lower-priority audio/text frames and cancels in-flight streams via `AbortSignal` (`<10 ms`), while rich UI cards travel over a separate `DashBus`.
 - **Three-tier brain:** 0 ms deterministic intents (timers, repeat, `"wdym"`, quick-geo) -> streaming Tier 1 LLM (`enable_thinking: false`, speculative prefill restricted to read-only tools) -> async Tier 2 tool agent with filler phrases and interrupt context repair.
 - **Single-writer SQLite memory:** FTS5 + subprocess-isolated `sqlite-vec` (falls back to FTS5 on timeout) with bounded WAL checkpointing (`64 MiB` limit) and prompt-injection quarantine before consolidation.
-- **MCP v2 safety gate:** Post-mutation state contract for write tools, SHA-256 TOCTOU approvals for destructive/external actions, and an optional external `VOXBOX_OVERLAY_DIR` for private integrations.
+- **MCP v2 safety gate:** Post-mutation state contract for write tools, in-process SHA-256 argument-hash approvals for destructive/external actions, and an optional external `VOXBOX_OVERLAY_DIR` for private integrations.
 
 Repo includes `voxbox doctor`, `voxbox pair`, `voxbox bench`, a `systemd` user unit, and an Android/Web client. Would love feedback on the frame bus, turn detection, and benchmark methodology.

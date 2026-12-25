@@ -39,7 +39,7 @@ mcp_servers:
 
 1. **Tool result shape:** Return `{"ok": bool, "state": dict, "summary": str, "card": dict | None}`.
 2. **Read-only vs write:** Set `read_only_hint=True` on read-only tools so Tier 1 speculative turns can call them safely. Any mutating tool (`read_only_hint=False`) MUST return full post-mutation state in `state` (bare `"ok"` or `"done"` is rejected by `voxbox/mcp/safety.py`).
-3. **TOCTOU approval for destructive/external actions:** Compute `sha256` over canonicalized parameters and require a single-use `ApprovalToken` before sending messages, running shell mutations, or controlling devices.
+3. **In-process argument-hash approval for destructive/external actions:** Compute `sha256` over canonicalized parameters and require a single-use `ApprovalToken` before sending messages, running shell mutations, or controlling devices.
 4. **Spoken-first summaries:** Keep `summary` to 1–2 short plain sentences. Put routes, tables, or citations in `card`:
 
 ```json

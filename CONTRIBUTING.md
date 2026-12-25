@@ -20,8 +20,8 @@ uv run ruff check .
 4. **Tool safety:**
    - Speculative turns may call only `read_only` tools (non-readonly calls raise `SpeculativeSideEffectError`).
    - Write/mutating MCP tools must return structured post-mutation state (never bare `"ok"` or `"done"`).
-   - Destructive or external actions require single-use SHA-256 TOCTOU approval tokens.
-5. **Public repo hygiene:** Never commit personal home paths, private Tailscale/CGNAT IPs (RFC 6598 range), personal handles, or API tokens. Personal integrations belong strictly in an external `VOXBOX_OVERLAY_DIR`.
+   - Destructive or external actions require single-use in-process SHA-256 argument-hash approval tokens.
+5. **Public repo hygiene:** Never commit personal home paths, private VPN/CGNAT IPs (RFC 6598 range), personal handles, or API tokens. Personal integrations belong strictly in an external `VOXBOX_OVERLAY_DIR`.
 
 ## Pull Request Checklist
 
@@ -29,4 +29,4 @@ uv run ruff check .
 - [ ] Linter clean (`uv run ruff check .`).
 - [ ] No hardcoded home paths, private IPs, tokens, or `TODO`/`FIXME`/`TBD` placeholders.
 - [ ] If speech models or audio paths changed, updated benchmark numbers in `docs/benchmarks.md` via `voxbox bench`.
-- [ ] Public contracts in `docs/PROJECT.md` and `docs/mcp-plugins.md` kept in sync.
+- [ ] Public contracts in `docs/architecture.md` and `docs/mcp-plugins.md` kept in sync.

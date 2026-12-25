@@ -17,7 +17,7 @@ from tests.e2e.harness.runtime import VoxboxHarness
 
 
 # =============================================================================
-# F18: Tailscale WSS & WebRTC Transport (Tier 1: 5, Tier 2: 5)
+# F18: WSS & WebRTC Transport (Tier 1: 5, Tier 2: 5)
 # =============================================================================
 
 
@@ -324,7 +324,7 @@ def test_f20_t1_android_aec3_and_audiotrack_flush_contract(voxbox_harness: Voxbo
 @pytest.mark.e2e_tier1
 def test_f20_t1_android_gradle_unit_tests_pass(voxbox_harness: VoxboxHarness) -> None:
     root = _android_root(voxbox_harness)
-    gradle_home = Path(os.environ.get("GRADLE_USER_HOME", "~/.gradle"))
+    gradle_home = Path(os.environ.get("GRADLE_USER_HOME", str(Path.home() / ".gradle")))
     gradlew = root / "gradlew"
     gradle_bin: str | None = str(gradlew) if gradlew.is_file() else shutil.which("gradle")
     if gradle_bin is None and gradle_home.is_dir():

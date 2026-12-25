@@ -56,7 +56,6 @@
 
 | Metric | Target | Measured (Live) | Status |
 |---|---:|---:|:---:|
-| `InterruptionFrame` -> `AbortSignal.any()` propagation (p50 / p95) | `< 10.0 ms` | `0.015 ms` / `0.022 ms` | PASS |
 | Alkove Focus+Timbre bystander attenuation (`two_speaker_mixed.wav`) | `<= -20 dB` | `-51.83 dB` (`bystander_frames=0`) | PASS |
 | Alkove Focus+Timbre turn close delay after target stops | `<= 400 ms` | `383.2 ms` (`target_frames=97`) | PASS |
 | EchoGate `-6 dB` echo bleed rejection + genuine barge-in pass-through | `0%` false cancel / `100%` barge-in | `0%` false cancel / `100%` barge-in | PASS |

@@ -1,4 +1,10 @@
-"""Append-only Ed25519-signed, SHA-256 hash-chained audit ledger for MCP tool executions."""
+"""Local append-only hash-chained JSONL execution log for MCP tool calls.
+
+Entries are hash-chained with SHA-256 and signed with a local host key to detect
+accidental log corruption or naive edits when verifying a log offline. Because
+the signing key is stored on the same host, this log is not a security boundary
+against a host-level attacker with write access to both the key and log file.
+"""
 
 from __future__ import annotations
 
@@ -23,7 +29,7 @@ _GENESIS_HASH = "0" * 64
 
 
 class AuditChainError(RuntimeError):
-    """Raised when the Ed25519 hash-chained audit ledger fails integrity verification."""
+    """Raised when the local hash-chained execution log fails integrity verification."""
 
 
 def canonical_json(data: Any) -> str:
@@ -31,7 +37,7 @@ def canonical_json(data: Any) -> str:
 
 
 class AuditLedger:
-    """Append-only Ed25519-signed, SHA-256 hash-chained audit ledger."""
+    """Local append-only hash-chained JSONL execution log for MCP tool calls."""
 
     def __init__(
         self,
@@ -139,7 +145,7 @@ class AuditLedger:
             return entry
 
     def verify_chain(self, entries: list[dict[str, Any]] | None = None) -> bool:
-        """Verify monotonic sequence, SHA-256 chain links, and Ed25519 signatures."""
+        """Verify monotonic sequence, SHA-256 chain links, and local-key signatures."""
         items = self.load_entries() if entries is None else entries
         expected_prev = _GENESIS_HASH
         for idx, entry in enumerate(items, start=1):

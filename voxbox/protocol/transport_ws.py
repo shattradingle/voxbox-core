@@ -1,4 +1,4 @@
-"""Tailscale WSS/WS gateway, SHA-256 TOFU cert helper, QR pairing, and idempotent outbox acks."""
+"""WSS/WS gateway, SHA-256 TOFU cert helper, QR pairing, and idempotent outbox acks."""
 
 from __future__ import annotations
 
